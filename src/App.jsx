@@ -1,0 +1,1449 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Search, Plus, X, ChevronRight, AlertTriangle, Paperclip, ExternalLink,
+  Trash2, Pencil, Link2, Store, CalendarDays, User, Clock,
+  MessageSquare, Loader2, CheckCircle2, Send, Inbox,
+  ArrowUpDown, Download, Bell, ListChecks, Circle, ChevronDown
+} from 'lucide-react';
+import { db } from './firebase';
+import {
+  collection, doc, onSnapshot, setDoc, deleteDoc, arrayUnion,
+} from 'firebase/firestore';
+
+const RECORDS_COLLECTION = 'posRecords';
+const ASSIGNEES_DOC_PATH = ['meta', 'assignees'];
+const KEY_TASKS_COLLECTION = 'keyTasks';
+const INCOMING_REQUESTS_COLLECTION = 'incomingRequests';
+
+const REQUIRED_FIELDS = [
+  { key: 'posName', label: 'POS name' },
+  { key: 'restaurantName', label: 'Restaurant name' },
+  { key: 'dueDate', label: 'Due date' },
+  { key: 'expectedGMV', label: 'Expected GMV' },
+  { key: 'posContact', label: 'POS email/phone' },
+  { key: 'jiraLink', label: 'Jira link' },
+  { key: 'status', label: 'Integration status' },
+  { key: 'priority', label: 'Priority' },
+  { key: 'type', label: 'PAT/QSR/Mixed' },
+  { key: 'assignee', label: 'Assignee' },
+];
+
+const STATUS_OPTIONS = [
+  'Pending with Vendor',
+  'Pending with Sales',
+  'POS Discovery',
+  'POS Implementation',
+  'Ready for Live Test',
+  'Ready for Go Live',
+  'Ready - Find Restaurant',
+];
+const STATUS_STYLES = {
+  'Pending with Vendor': 'bg-amber-100 text-amber-800',
+  'Pending with Sales': 'bg-pink-100 text-rose-700',
+  'POS Discovery': 'bg-blue-100 text-blue-700',
+  'POS Implementation': 'bg-indigo-100 text-indigo-700',
+  'Ready for Live Test': 'bg-emerald-100 text-emerald-800',
+  'Ready for Go Live': 'bg-lime-100 text-lime-800',
+  'Ready - Find Restaurant': 'bg-purple-100 text-purple-700',
+};
+
+const ONGOING_STATUSES = STATUS_OPTIONS.filter((s) => s !== 'Ready for Go Live');
+
+const PRIORITY_OPTIONS = ['High', 'Medium', 'Low'];
+const PRIORITY_STYLES = {
+  High: 'bg-red-50 text-red-700',
+  Medium: 'bg-amber-50 text-amber-700',
+  Low: 'bg-slate-100 text-slate-600',
+};
+
+const TYPE_OPTIONS = ['PAT', 'QSR', 'Mixed'];
+const TYPE_STYLES = {
+  PAT: 'bg-violet-50 text-violet-700',
+  QSR: 'bg-indigo-50 text-indigo-700',
+  Mixed: 'bg-gradient-to-r from-violet-100 to-indigo-100 text-violet-700',
+};
+
+const DEFAULT_ASSIGNEES = [
+  'Piyumi Weerasinghe',
+  'Mohamad Alnayef',
+  'Tareq Ziyad',
+  'Mohammed Faraz',
+  'Emad Babkr',
+];
+
+function generateId() {
+  return `pos_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function emptyDraft() {
+  return {
+    id: null,
+    posName: '',
+    restaurantName: '',
+    dueDate: '',
+    expectedGMV: '',
+    posContact: '',
+    jiraLink: '',
+    status: 'Pending with Vendor',
+    priority: 'Medium',
+    type: 'PAT',
+    assignee: '',
+    attachments: [],
+    notes: [],
+    completed: false,
+    createdAt: null,
+    updatedAt: null,
+  };
+}
+
+function emptyTaskDraft() {
+  return {
+    id: null,
+    name: '',
+    restaurant: '',
+    priority: 'Medium',
+    links: [],
+    completed: false,
+    createdAt: null,
+    updatedAt: null,
+  };
+}
+
+function daysOpen(createdAt) {
+  if (!createdAt) return 0;
+  const ms = Date.now() - new Date(createdAt).getTime();
+  return Math.max(0, Math.floor(ms / 86400000));
+}
+
+function csvEscape(value) {
+  const str = String(value ?? '');
+  if (/[",\n]/.test(str)) return '"' + str.replace(/"/g, '""') + '"';
+  return str;
+}
+
+function buildCSV(list) {
+  const headers = ['POS Name', 'Restaurant', 'Status', 'Priority', 'Type', 'Due Date', 'Expected GMV (SAR)', 'Assignee'];
+  const rows = list.map((r) => [
+    r.posName || '',
+    r.restaurantName || '',
+    r.status || '',
+    r.priority || '',
+    r.type || '',
+    formatDate(r.dueDate),
+    r.expectedGMV ? Number(r.expectedGMV).toLocaleString('en-US') : '',
+    r.assignee || '',
+  ]);
+  return [headers, ...rows].map((row) => row.map(csvEscape).join(',')).join('\n');
+}
+
+const EXPORT_FILE_NAMES = { readyLive: 'ready-for-go-live', incomplete: 'needs-attention', ongoing: 'ongoing-integrations' };
+
+function exportCSV(list, filterKey) {
+  const csv = buildCSV(list);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `integration-tracker-${EXPORT_FILE_NAMES[filterKey] || 'export'}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function getCompleteness(record) {
+  const missing = REQUIRED_FIELDS.filter(
+    (f) => !record[f.key] || String(record[f.key]).trim() === ''
+  );
+  const filled = REQUIRED_FIELDS.length - missing.length;
+  const percent = Math.round((filled / REQUIRED_FIELDS.length) * 100);
+  return { percent, missing: missing.map((f) => f.label) };
+}
+
+function ringColor(percent) {
+  if (percent === 100) return '#7C3AED';
+  if (percent >= 60) return '#D97706';
+  return '#DC2626';
+}
+
+function formatGMV(value) {
+  if (value === '' || value === null || value === undefined) return '—';
+  const num = Number(value);
+  if (Number.isNaN(num)) return '—';
+  return 'SAR ' + num.toLocaleString('en-US');
+}
+
+function formatDate(value) {
+  if (!value) return '—';
+  const d = new Date(value + 'T00:00:00');
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function isOverdue(record) {
+  if (!record.dueDate || record.status === 'Ready for Go Live') return false;
+  const d = new Date(record.dueDate + 'T00:00:00');
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return d < today;
+}
+
+function initials(name) {
+  if (!name) return '?';
+  const parts = name.trim().split(/\s+/);
+  return parts.slice(0, 2).map((p) => p[0]?.toUpperCase()).join('');
+}
+
+function CompletenessRing({ percent, size = 34 }) {
+  const radius = (size - 4) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference - (percent / 100) * circumference;
+  const color = ringColor(percent);
+  return (
+    <div className="relative flex-shrink-0" style={{ width: size, height: size }}>
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ transform: 'rotate(-90deg)' }}>
+        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="#F1EFFE" strokeWidth="3.5" />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke={color}
+          strokeWidth="3.5"
+          strokeDasharray={circumference}
+          strokeDashoffset={offset}
+          strokeLinecap="round"
+        />
+      </svg>
+      <span
+        className="absolute inset-0 flex items-center justify-center font-semibold"
+        style={{ color, fontSize: size * 0.28 }}
+      >
+        {percent}
+      </span>
+    </div>
+  );
+}
+
+function Badge({ children, className }) {
+  return (
+    <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${className}`}>
+      {children}
+    </span>
+  );
+}
+
+function FieldLabel({ children, missing }) {
+  return (
+    <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">
+      {children}
+      {missing && <span className="w-1.5 h-1.5 rounded-full bg-red-400" title="Required field missing" />}
+    </label>
+  );
+}
+
+function DaysOpenBadge({ createdAt }) {
+  const days = daysOpen(createdAt);
+  let cls = 'bg-slate-100 text-slate-600';
+  if (days >= 7) cls = 'bg-red-50 text-red-700';
+  else if (days >= 3) cls = 'bg-amber-50 text-amber-700';
+  return <Badge className={cls}>{days === 0 ? 'Opened today' : `Open ${days}d`}</Badge>;
+}
+
+export default function App() {
+  const [records, setRecords] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  const [search, setSearch] = useState('');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [draft, setDraft] = useState(emptyDraft());
+  const [isNew, setIsNew] = useState(true);
+  const [noteInput, setNoteInput] = useState('');
+  const [attachInput, setAttachInput] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [toast, setToast] = useState('');
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [showCompletedRecords, setShowCompletedRecords] = useState(false);
+  const [activeFilter, setActiveFilter] = useState(null); // null | 'readyLive' | 'incomplete' | 'ongoing'
+  const [assigneeList, setAssigneeList] = useState(DEFAULT_ASSIGNEES);
+  const [addingAssignee, setAddingAssignee] = useState(false);
+  const [newAssigneeName, setNewAssigneeName] = useState('');
+
+  // Sorting (Ready for go live / Ongoing integrations views only)
+  const [sortBy, setSortBy] = useState('dueDate'); // 'dueDate' | 'gmv' | 'priority'
+  const [sortDir, setSortDir] = useState('desc');
+
+  // Status tabs within "Ongoing integrations"
+  const [statusTab, setStatusTab] = useState('All');
+
+  // Key Tasks
+  const [keyTasks, setKeyTasks] = useState([]);
+  const [taskFormOpen, setTaskFormOpen] = useState(false);
+  const [taskDraft, setTaskDraft] = useState(emptyTaskDraft());
+  const [isNewTask, setIsNewTask] = useState(true);
+  const [taskLinkInput, setTaskLinkInput] = useState('');
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState(null);
+  const [showCompletedTasks, setShowCompletedTasks] = useState(false);
+
+  // Incoming requests (from the integration bot)
+  const [incomingRequests, setIncomingRequests] = useState([]);
+  const [requestsPanelOpen, setRequestsPanelOpen] = useState(false);
+
+  // --- Real-time data ---
+  useEffect(() => {
+    const unsubRecords = onSnapshot(
+      collection(db, RECORDS_COLLECTION),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setRecords(list);
+        setLoaded(true);
+      },
+      (err) => {
+        console.error('Records listener error', err);
+        setLoaded(true);
+      }
+    );
+
+    const assigneesRef = doc(db, ...ASSIGNEES_DOC_PATH);
+    const unsubAssignees = onSnapshot(
+      assigneesRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.list) && data.list.length) setAssigneeList(data.list);
+        } else {
+          setDoc(assigneesRef, { list: DEFAULT_ASSIGNEES }).catch((e) => console.error(e));
+        }
+      },
+      (err) => console.error('Assignees listener error', err)
+    );
+
+    const unsubTasks = onSnapshot(
+      collection(db, KEY_TASKS_COLLECTION),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        list.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+        setKeyTasks(list);
+      },
+      (err) => console.error('Key tasks listener error', err)
+    );
+
+    const unsubRequests = onSnapshot(
+      collection(db, INCOMING_REQUESTS_COLLECTION),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        list.sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+        setIncomingRequests(list);
+      },
+      (err) => console.error('Incoming requests listener error', err)
+    );
+
+    return () => {
+      unsubRecords();
+      unsubAssignees();
+      unsubTasks();
+      unsubRequests();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeFilter !== 'ongoing') setStatusTab('All');
+  }, [activeFilter]);
+
+  const persistAssignee = (name) => {
+    const assigneesRef = doc(db, ...ASSIGNEES_DOC_PATH);
+    setDoc(assigneesRef, { list: arrayUnion(name) }, { merge: true }).catch((e) =>
+      console.error('Failed to save assignee', e)
+    );
+  };
+
+  const addAssignee = () => {
+    const name = newAssigneeName.trim();
+    if (!name) return;
+    if (!assigneeList.includes(name)) persistAssignee(name);
+    setDraft((d) => ({ ...d, assignee: name }));
+    setNewAssigneeName('');
+    setAddingAssignee(false);
+  };
+
+  const showToast = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 1800);
+  };
+
+  const activeRecords = useMemo(() => records.filter((r) => !r.completed), [records]);
+  const completedRecords = useMemo(() => records.filter((r) => r.completed), [records]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    let base = q ? activeRecords.filter((r) => (r.posName || '').toLowerCase().includes(q)) : activeRecords;
+    if (activeFilter === 'readyLive') base = base.filter((r) => r.status === 'Ready for Go Live');
+    else if (activeFilter === 'incomplete') base = base.filter((r) => getCompleteness(r).percent < 100);
+    else if (activeFilter === 'ongoing') {
+      base = base.filter((r) => r.status !== 'Ready for Go Live');
+      if (statusTab !== 'All') base = base.filter((r) => r.status === statusTab);
+    }
+
+    const sortable = activeFilter === 'readyLive' || activeFilter === 'ongoing';
+    const priorityRank = { High: 3, Medium: 2, Low: 1 };
+
+    return [...base].sort((a, b) => {
+      if (sortable && sortBy === 'gmv') {
+        const av = Number(a.expectedGMV) || 0;
+        const bv = Number(b.expectedGMV) || 0;
+        return sortDir === 'desc' ? bv - av : av - bv;
+      }
+      if (sortable && sortBy === 'priority') {
+        const av = priorityRank[a.priority] || 0;
+        const bv = priorityRank[b.priority] || 0;
+        return sortDir === 'desc' ? bv - av : av - bv;
+      }
+      if (!a.dueDate && !b.dueDate) return 0;
+      if (!a.dueDate) return 1;
+      if (!b.dueDate) return -1;
+      return new Date(a.dueDate) - new Date(b.dueDate);
+    });
+  }, [activeRecords, search, activeFilter, sortBy, sortDir, statusTab]);
+
+  const stats = useMemo(() => {
+    const total = activeRecords.length;
+    const readyLive = activeRecords.filter((r) => r.status === 'Ready for Go Live').length;
+    const incomplete = activeRecords.filter((r) => getCompleteness(r).percent < 100).length;
+    const ongoing = activeRecords.filter((r) => r.status !== 'Ready for Go Live').length;
+    return { total, readyLive, incomplete, ongoing };
+  }, [activeRecords]);
+
+  const toggleFilter = (key) => {
+    setActiveFilter((prev) => (prev === key ? null : key));
+  };
+
+  const FILTER_LABELS = { readyLive: 'Ready for go live', incomplete: 'Needs attention', ongoing: 'Ongoing integrations' };
+
+  const openNew = () => {
+    setDraft(emptyDraft());
+    setIsNew(true);
+    setConfirmDelete(false);
+    setNoteInput('');
+    setAttachInput('');
+    setAddingAssignee(false);
+    setNewAssigneeName('');
+    setDrawerOpen(true);
+  };
+
+  const openEdit = (record) => {
+    setDraft({ ...record, attachments: [...(record.attachments || [])], notes: [...(record.notes || [])] });
+    setIsNew(false);
+    setConfirmDelete(false);
+    setNoteInput('');
+    setAttachInput('');
+    setAddingAssignee(false);
+    setNewAssigneeName('');
+    setDrawerOpen(true);
+  };
+
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    setConfirmDelete(false);
+  };
+
+  const saveDraft = async () => {
+    if (!draft.posName.trim()) {
+      showToast('POS name is required');
+      return;
+    }
+    const now = new Date().toISOString();
+    try {
+      if (isNew) {
+        const id = generateId();
+        const record = { ...draft, id, createdAt: now, updatedAt: now };
+        await setDoc(doc(db, RECORDS_COLLECTION, id), record);
+      } else {
+        await setDoc(doc(db, RECORDS_COLLECTION, draft.id), { ...draft, updatedAt: now });
+      }
+      showToast(isNew ? 'POS added' : 'Changes saved');
+      closeDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to save — check your connection');
+    }
+  };
+
+  const deleteRecord = async () => {
+    try {
+      await deleteDoc(doc(db, RECORDS_COLLECTION, draft.id));
+      showToast('POS removed');
+      closeDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to delete');
+    }
+  };
+
+  const toggleRecordComplete = async (record) => {
+    const now = new Date().toISOString();
+    try {
+      await setDoc(doc(db, RECORDS_COLLECTION, record.id), { ...record, completed: !record.completed, updatedAt: now });
+      showToast(record.completed ? 'Moved back to active' : 'Marked as completed');
+      closeDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to update');
+    }
+  };
+
+  const clearAll = async () => {
+    try {
+      await Promise.all(records.map((r) => deleteDoc(doc(db, RECORDS_COLLECTION, r.id))));
+      setConfirmClear(false);
+      showToast('All data cleared');
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to clear all data');
+    }
+  };
+
+  const addAttachment = () => {
+    const val = attachInput.trim();
+    if (!val) return;
+    setDraft((d) => ({ ...d, attachments: [...(d.attachments || []), val] }));
+    setAttachInput('');
+  };
+
+  const removeAttachment = (idx) => {
+    setDraft((d) => ({ ...d, attachments: d.attachments.filter((_, i) => i !== idx) }));
+  };
+
+  const addNote = () => {
+    const val = noteInput.trim();
+    if (!val) return;
+    const note = { id: generateId(), text: val, timestamp: new Date().toISOString() };
+    setDraft((d) => ({ ...d, notes: [note, ...(d.notes || [])] }));
+    setNoteInput('');
+  };
+
+  const removeNote = (id) => {
+    setDraft((d) => ({ ...d, notes: d.notes.filter((n) => n.id !== id) }));
+  };
+
+  // --- Key Tasks ---
+  const openNewTask = () => {
+    setTaskDraft(emptyTaskDraft());
+    setIsNewTask(true);
+    setTaskLinkInput('');
+    setTaskFormOpen(true);
+  };
+
+  const openEditTask = (task) => {
+    setTaskDraft({ ...task, links: [...(task.links || [])] });
+    setIsNewTask(false);
+    setTaskLinkInput('');
+    setTaskFormOpen(true);
+  };
+
+  const closeTaskForm = () => {
+    setTaskFormOpen(false);
+    setTaskLinkInput('');
+  };
+
+  const addTaskLink = () => {
+    const val = taskLinkInput.trim();
+    if (!val) return;
+    setTaskDraft((d) => ({ ...d, links: [...(d.links || []), val] }));
+    setTaskLinkInput('');
+  };
+
+  const removeTaskLink = (idx) => {
+    setTaskDraft((d) => ({ ...d, links: d.links.filter((_, i) => i !== idx) }));
+  };
+
+  const saveTask = async () => {
+    if (!taskDraft.name.trim()) {
+      showToast('Task name is required');
+      return;
+    }
+    const now = new Date().toISOString();
+    try {
+      if (isNewTask) {
+        const id = generateId();
+        await setDoc(doc(db, KEY_TASKS_COLLECTION, id), { ...taskDraft, id, createdAt: now, updatedAt: now });
+      } else {
+        await setDoc(doc(db, KEY_TASKS_COLLECTION, taskDraft.id), { ...taskDraft, updatedAt: now });
+      }
+      showToast(isNewTask ? 'Task added' : 'Task updated');
+      closeTaskForm();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to save task');
+    }
+  };
+
+  const deleteTask = async (id) => {
+    try {
+      await deleteDoc(doc(db, KEY_TASKS_COLLECTION, id));
+      setConfirmDeleteTaskId(null);
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to delete task');
+    }
+  };
+
+  const toggleTaskComplete = async (task) => {
+    const now = new Date().toISOString();
+    try {
+      await setDoc(doc(db, KEY_TASKS_COLLECTION, task.id), { ...task, completed: !task.completed, updatedAt: now });
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to update task');
+    }
+  };
+
+  const openTasks = useMemo(() => keyTasks.filter((t) => !t.completed), [keyTasks]);
+  const completedTasks = useMemo(() => keyTasks.filter((t) => t.completed), [keyTasks]);
+
+  // --- Incoming requests (from the integration bot) ---
+  const dismissRequest = async (id) => {
+    try {
+      await deleteDoc(doc(db, INCOMING_REQUESTS_COLLECTION, id));
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to dismiss request');
+    }
+  };
+
+  const createPosFromRequest = (req) => {
+    const noteBits = [];
+    if (req.requestedBy) noteBits.push(`Requested by ${req.requestedBy} via Slack integration bot`);
+    if (req.gmvRaw) noteBits.push(`Reported GMV: ${req.gmvRaw}`);
+    const initialNotes = noteBits.length
+      ? [{ id: generateId(), text: noteBits.join(' — '), timestamp: req.submittedAt || new Date().toISOString() }]
+      : [];
+    setDraft({
+      ...emptyDraft(),
+      posName: req.posName || '',
+      restaurantName: req.restaurantName || '',
+      posContact: req.posContact || '',
+      jiraLink: req.jiraLink || '',
+      notes: initialNotes,
+    });
+    setIsNew(true);
+    setConfirmDelete(false);
+    setNoteInput('');
+    setAttachInput('');
+    setAddingAssignee(false);
+    setNewAssigneeName('');
+    setDrawerOpen(true);
+    setRequestsPanelOpen(false);
+  };
+
+  const draftCompleteness = getCompleteness(draft);
+
+  return (
+    <div className="min-h-screen w-full bg-white" style={{ fontFamily: "'Inter', ui-sans-serif, system-ui, sans-serif" }}>
+      {/* Header */}
+      <div className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-violet-100">
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-violet-600 flex items-center justify-center flex-shrink-0">
+                <Link2 size={20} className="text-white" />
+              </div>
+              <div>
+                <h1 className="font-display font-bold text-lg text-slate-900 leading-tight">Integration tracker</h1>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="text-xs text-slate-400">Shared with team · live sync</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 flex-1 sm:flex-initial justify-end">
+              <div className="relative flex-1 sm:flex-initial max-w-xs">
+                <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search by POS name..."
+                  className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                />
+              </div>
+              <button
+                onClick={openNew}
+                className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 active:scale-[0.98] text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+              >
+                <Plus size={16} /> Add POS
+              </button>
+              <div className="relative">
+                <button
+                  onClick={() => setRequestsPanelOpen((v) => !v)}
+                  className="p-2 rounded-lg hover:bg-slate-100 transition relative"
+                  title="New integration requests"
+                >
+                  <Bell size={18} className="text-slate-500" />
+                  {incomingRequests.length > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-red-500 text-white text-[10px] font-semibold flex items-center justify-center">
+                      {incomingRequests.length > 9 ? '9+' : incomingRequests.length}
+                    </span>
+                  )}
+                </button>
+                {requestsPanelOpen && (
+                  <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-xl shadow-lg z-30 max-h-96 overflow-y-auto">
+                    <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                      <span className="text-sm font-semibold text-slate-800">New integration requests</span>
+                      <button onClick={() => setRequestsPanelOpen(false)} className="text-slate-400 hover:text-slate-600">
+                        <X size={14} />
+                      </button>
+                    </div>
+                    {incomingRequests.length === 0 ? (
+                      <p className="text-xs text-slate-400 px-4 py-4">Nothing new right now.</p>
+                    ) : (
+                      <div className="divide-y divide-slate-100">
+                        {incomingRequests.map((req) => (
+                          <div key={req.id} className="px-4 py-3">
+                            <p className="text-sm font-medium text-slate-800">{req.posName || 'New request'}</p>
+                            {req.restaurantName && <p className="text-xs text-slate-500">{req.restaurantName}</p>}
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-1 text-xs text-slate-400">
+                              {req.gmvRaw && <span>GMV: {req.gmvRaw}</span>}
+                              {req.requestedBy && <span>By: {req.requestedBy}</span>}
+                            </div>
+                            {req.jiraLink && (
+                              <a
+                                href={req.jiraLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-xs text-violet-600 hover:text-violet-700 mt-1"
+                              >
+                                <Link2 size={11} /> Jira ticket
+                              </a>
+                            )}
+                            {req.submittedAt && (
+                              <p className="text-xs text-slate-400 mt-1">
+                                {new Date(req.submittedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                              </p>
+                            )}
+                            <div className="flex items-center gap-3 mt-2">
+                              <button onClick={() => createPosFromRequest(req)} className="text-xs font-medium text-violet-600 hover:text-violet-700">
+                                Add to tracker
+                              </button>
+                              <button onClick={() => dismissRequest(req.id)} className="text-xs text-slate-400 hover:text-red-500">
+                                Dismiss
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-6">
+        {/* Key Tasks */}
+        <div className="mb-6 border border-violet-100 rounded-2xl overflow-hidden">
+          <div className="bg-violet-50/60 px-5 py-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <ListChecks size={16} className="text-violet-600" />
+              <h2 className="font-display font-semibold text-sm text-slate-800">In Progress – Key Tasks</h2>
+              <span className="text-xs text-slate-400">({openTasks.length})</span>
+            </div>
+            {!taskFormOpen && (
+              <button onClick={openNewTask} className="flex items-center gap-1 text-xs font-medium text-violet-600 hover:text-violet-700 transition">
+                <Plus size={14} /> Add task
+              </button>
+            )}
+          </div>
+
+          {taskFormOpen && (
+            <div className="px-5 py-4 border-t border-violet-100 bg-white space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  value={taskDraft.name}
+                  onChange={(e) => setTaskDraft({ ...taskDraft, name: e.target.value })}
+                  placeholder="Task name"
+                  className="col-span-2 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                />
+                <input
+                  value={taskDraft.restaurant}
+                  onChange={(e) => setTaskDraft({ ...taskDraft, restaurant: e.target.value })}
+                  placeholder="Restaurant"
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                />
+                <select
+                  value={taskDraft.priority}
+                  onChange={(e) => setTaskDraft({ ...taskDraft, priority: e.target.value })}
+                  className="px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                >
+                  {PRIORITY_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                </select>
+              </div>
+              <div>
+                <div className="flex gap-2">
+                  <input
+                    value={taskLinkInput}
+                    onChange={(e) => setTaskLinkInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && addTaskLink()}
+                    placeholder="Paste Jira / SRE link"
+                    className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                  <button onClick={addTaskLink} className="px-3 rounded-lg border border-slate-200 hover:bg-violet-50 text-violet-600 transition">
+                    <Plus size={16} />
+                  </button>
+                </div>
+                {taskDraft.links && taskDraft.links.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {taskDraft.links.map((url, i) => (
+                      <span key={i} className="inline-flex items-center gap-1.5 bg-violet-50 text-violet-700 text-xs px-2.5 py-1.5 rounded-lg max-w-xs truncate">
+                        <Link2 size={11} className="flex-shrink-0" /> <span className="truncate">{url}</span>
+                        <button onClick={() => removeTaskLink(i)} className="hover:text-red-500 transition flex-shrink-0">
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button onClick={closeTaskForm} className="px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition">
+                  Cancel
+                </button>
+                <button onClick={saveTask} className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition">
+                  {isNewTask ? 'Add task' : 'Save'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {openTasks.length === 0 && !taskFormOpen ? (
+            <p className="text-xs text-slate-400 px-5 py-4">No open tasks right now.</p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {openTasks.map((t) => (
+                <div key={t.id} className="px-5 py-3 flex items-center gap-3 flex-wrap hover:bg-slate-50/60 transition-colors">
+                  <button
+                    onClick={() => toggleTaskComplete(t)}
+                    title="Mark as completed"
+                    className="text-slate-300 hover:text-emerald-500 transition flex-shrink-0"
+                  >
+                    <Circle size={16} />
+                  </button>
+                  <Badge className={PRIORITY_STYLES[t.priority] || 'bg-slate-100 text-slate-600'}>{t.priority}</Badge>
+                  <div className="flex-1 min-w-[140px]">
+                    <p className="text-sm font-medium text-slate-800">{t.name}</p>
+                    {t.restaurant && <p className="text-xs text-slate-500">{t.restaurant}</p>}
+                  </div>
+                  {t.links && t.links.length > 0 && (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {t.links.map((url, i) => (
+                        <a
+                          key={i}
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={url}
+                          className="p-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-600 transition"
+                        >
+                          <Link2 size={12} />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                  <DaysOpenBadge createdAt={t.createdAt} />
+                  <button onClick={() => openEditTask(t)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 transition">
+                    <Pencil size={13} />
+                  </button>
+                  {confirmDeleteTaskId === t.id ? (
+                    <span className="flex items-center gap-1.5 text-xs">
+                      <button onClick={() => deleteTask(t.id)} className="text-red-600 font-medium hover:underline">Yes</button>
+                      <button onClick={() => setConfirmDeleteTaskId(null)} className="text-slate-400 hover:underline">No</button>
+                    </span>
+                  ) : (
+                    <button onClick={() => setConfirmDeleteTaskId(t.id)} className="p-1.5 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-500 transition">
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {completedTasks.length > 0 && (
+            <div className="border-t border-violet-100">
+              <button
+                onClick={() => setShowCompletedTasks((v) => !v)}
+                className="w-full flex items-center gap-1.5 px-5 py-2.5 text-xs font-medium text-slate-400 hover:text-slate-600 transition"
+              >
+                <CheckCircle2 size={12} /> Completed ({completedTasks.length})
+                <ChevronDown size={12} className={`transition-transform ${showCompletedTasks ? 'rotate-180' : ''}`} />
+              </button>
+              {showCompletedTasks && (
+                <div className="divide-y divide-slate-100 bg-slate-50/50">
+                  {completedTasks.map((t) => (
+                    <div key={t.id} className="px-5 py-2.5 flex items-center gap-3 flex-wrap">
+                      <CheckCircle2 size={16} className="text-emerald-500 flex-shrink-0" />
+                      <div className="flex-1 min-w-[140px]">
+                        <p className="text-sm text-slate-500 line-through">{t.name}</p>
+                        {t.restaurant && <p className="text-xs text-slate-400">{t.restaurant}</p>}
+                      </div>
+                      <button onClick={() => toggleTaskComplete(t)} className="text-xs font-medium text-violet-600 hover:text-violet-700 transition">
+                        Reopen
+                      </button>
+                      <button onClick={() => deleteTask(t.id)} className="p-1.5 rounded-lg hover:bg-red-50 text-slate-300 hover:text-red-500 transition">
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Stats */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+          <button
+            onClick={() => setActiveFilter(null)}
+            className={`text-left bg-violet-50 rounded-xl p-4 border transition ${activeFilter === null ? 'border-violet-400 ring-2 ring-violet-200' : 'border-violet-100 hover:border-violet-200'}`}
+          >
+            <p className="text-2xl font-display font-bold text-violet-900">{stats.total}</p>
+            <p className="text-xs text-violet-600 font-medium mt-0.5">Total POS</p>
+          </button>
+          <button
+            onClick={() => toggleFilter('readyLive')}
+            className={`text-left bg-emerald-50 rounded-xl p-4 border transition ${activeFilter === 'readyLive' ? 'border-emerald-400 ring-2 ring-emerald-200' : 'border-emerald-100 hover:border-emerald-200'}`}
+          >
+            <p className="text-2xl font-display font-bold text-emerald-800">{stats.readyLive}</p>
+            <p className="text-xs text-emerald-600 font-medium mt-0.5">Ready for go live</p>
+          </button>
+          <button
+            onClick={() => toggleFilter('incomplete')}
+            className={`text-left bg-amber-50 rounded-xl p-4 border transition ${activeFilter === 'incomplete' ? 'border-amber-400 ring-2 ring-amber-200' : 'border-amber-100 hover:border-amber-200'}`}
+          >
+            <p className="text-2xl font-display font-bold text-amber-800">{stats.incomplete}</p>
+            <p className="text-xs text-amber-600 font-medium mt-0.5">Needs attention</p>
+          </button>
+          <button
+            onClick={() => toggleFilter('ongoing')}
+            className={`text-left bg-red-50 rounded-xl p-4 border transition ${activeFilter === 'ongoing' ? 'border-red-400 ring-2 ring-red-200' : 'border-red-100 hover:border-red-200'}`}
+          >
+            <p className="text-2xl font-display font-bold text-red-800">{stats.ongoing}</p>
+            <p className="text-xs text-red-600 font-medium mt-0.5">Ongoing integrations</p>
+          </button>
+        </div>
+
+        {activeFilter && (
+          <div className="flex items-center flex-wrap gap-3 mb-4 text-sm">
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500">Showing:</span>
+              <span className="inline-flex items-center gap-1.5 bg-violet-100 text-violet-700 font-medium px-2.5 py-1 rounded-full text-xs">
+                {FILTER_LABELS[activeFilter]}
+                <button onClick={() => setActiveFilter(null)} className="hover:text-violet-900">
+                  <X size={12} />
+                </button>
+              </span>
+            </div>
+
+            {(activeFilter === 'readyLive' || activeFilter === 'ongoing') && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs text-slate-400">Sort by</span>
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value)}
+                  className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white focus-ring transition"
+                >
+                  <option value="dueDate">Due date</option>
+                  <option value="gmv">GMV</option>
+                  <option value="priority">Priority</option>
+                </select>
+                {sortBy !== 'dueDate' && (
+                  <button
+                    onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                    title={sortDir === 'desc' ? 'Highest first' : 'Lowest first'}
+                    className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition"
+                  >
+                    <ArrowUpDown size={12} className="text-slate-500" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(activeFilter === 'readyLive' || activeFilter === 'incomplete' || activeFilter === 'ongoing') && (
+              <button
+                onClick={() => exportCSV(filtered, activeFilter)}
+                className="ml-auto flex items-center gap-1.5 text-xs font-medium text-violet-600 hover:text-violet-700 border border-violet-200 hover:bg-violet-50 rounded-lg px-3 py-1.5 transition"
+              >
+                <Download size={13} /> Export CSV
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeFilter === 'ongoing' && (
+          <div className="flex items-center gap-2 mb-4 overflow-x-auto pb-1">
+            {['All', ...ONGOING_STATUSES].map((s) => (
+              <button
+                key={s}
+                onClick={() => setStatusTab(s)}
+                className={`whitespace-nowrap text-xs font-medium px-3 py-1.5 rounded-full border transition ${
+                  statusTab === s
+                    ? 'bg-violet-600 text-white border-violet-600'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-violet-300'
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!loaded ? (
+          <div className="flex items-center justify-center py-24 text-slate-400 gap-2">
+            <Loader2 size={20} className="animate-spin" /> Loading tracker...
+          </div>
+        ) : activeRecords.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-24 text-center border border-dashed border-violet-200 rounded-2xl">
+            <div className="w-14 h-14 rounded-full bg-violet-50 flex items-center justify-center mb-4">
+              <Inbox size={24} className="text-violet-400" />
+            </div>
+            <h3 className="font-display font-semibold text-slate-800 mb-1">Start your first integration</h3>
+            <p className="text-sm text-slate-500 mb-5 max-w-sm">Add a POS to begin tracking its onboarding, due date, and status.</p>
+            <button onClick={openNew} className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition">
+              <Plus size={16} /> Add POS
+            </button>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-24 text-center">
+            <p className="text-sm text-slate-500">
+              {search ? `No POS matches "${search}".` : `No POS in "${FILTER_LABELS[activeFilter]}" right now.`}
+            </p>
+          </div>
+        ) : (
+          <div className="border border-slate-100 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="bg-violet-50/60 text-left text-xs font-semibold text-violet-700 uppercase tracking-wide">
+                    <th className="px-4 py-3 w-12"></th>
+                    <th className="px-4 py-3">POS / Restaurant</th>
+                    <th className="px-4 py-3 hidden md:table-cell">Type</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Priority</th>
+                    <th className="px-4 py-3 hidden md:table-cell">GMV</th>
+                    <th className="px-4 py-3">Due date</th>
+                    <th className="px-4 py-3 hidden md:table-cell">Assignee</th>
+                    <th className="px-4 py-3 w-8"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filtered.map((r) => {
+                    const { percent, missing } = getCompleteness(r);
+                    const overdue = isOverdue(r);
+                    return (
+                      <tr
+                        key={r.id}
+                        onClick={() => openEdit(r)}
+                        className="cursor-pointer hover:bg-violet-50/40 transition-colors"
+                      >
+                        <td className="px-4 py-3">
+                          <div title={missing.length ? `Missing: ${missing.join(', ')}` : 'All details complete'}>
+                            <CompletenessRing percent={percent} />
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-slate-800">{r.posName || 'Untitled POS'}</span>
+                            {percent < 100 && <AlertTriangle size={14} className="text-amber-500 flex-shrink-0" title="Details missing" />}
+                          </div>
+                          <div className="flex items-center gap-1 text-xs text-slate-500 mt-0.5">
+                            <Store size={12} /> {r.restaurantName || '—'}
+                          </div>
+                          {missing.length > 0 && (
+                            <p className="text-xs text-amber-600 mt-0.5 truncate max-w-[240px]" title={`Missing: ${missing.join(', ')}`}>
+                              Missing: {missing.join(', ')}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 hidden md:table-cell">
+                          <Badge className={TYPE_STYLES[r.type] || 'bg-slate-100 text-slate-600'}>{r.type || '—'}</Badge>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge className={STATUS_STYLES[r.status] || 'bg-slate-100 text-slate-600'}>{r.status || '—'}</Badge>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge className={PRIORITY_STYLES[r.priority] || 'bg-slate-100 text-slate-600'}>{r.priority || '—'}</Badge>
+                        </td>
+                        <td className="px-4 py-3 hidden md:table-cell text-slate-700">{formatGMV(r.expectedGMV)}</td>
+                        <td className="px-4 py-3">
+                          <div className={`flex items-center gap-1 ${overdue ? 'text-red-600 font-medium' : 'text-slate-700'}`}>
+                            <CalendarDays size={13} /> {formatDate(r.dueDate)}
+                          </div>
+                          {overdue && <span className="text-xs text-red-500">Overdue</span>}
+                        </td>
+                        <td className="px-4 py-3 hidden md:table-cell">
+                          <div className="flex items-center gap-2">
+                            <div className="w-6 h-6 rounded-full bg-violet-100 text-violet-700 text-[10px] font-semibold flex items-center justify-center flex-shrink-0">
+                              {initials(r.assignee)}
+                            </div>
+                            <span className="text-slate-700 text-xs">{r.assignee || '—'}</span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2 justify-end">
+                            {r.status === 'Ready for Go Live' && (
+                              <button
+                                onClick={(e) => { e.stopPropagation(); toggleRecordComplete(r); }}
+                                title="Mark as completed"
+                                className="text-slate-300 hover:text-emerald-500 transition"
+                              >
+                                <CheckCircle2 size={16} />
+                              </button>
+                            )}
+                            <ChevronRight size={16} className="text-slate-300" />
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {completedRecords.length > 0 && (
+          <div className="mt-6 border border-violet-100 rounded-2xl overflow-hidden">
+            <button
+              onClick={() => setShowCompletedRecords((v) => !v)}
+              className="w-full flex items-center gap-1.5 px-5 py-3 text-xs font-medium text-slate-500 hover:text-slate-700 transition bg-violet-50/40"
+            >
+              <CheckCircle2 size={14} className="text-emerald-500" /> Completed integrations ({completedRecords.length})
+              <ChevronDown size={12} className={`transition-transform ${showCompletedRecords ? 'rotate-180' : ''}`} />
+            </button>
+            {showCompletedRecords && (
+              <div className="divide-y divide-slate-100">
+                {completedRecords.map((r) => (
+                  <div key={r.id} className="px-5 py-3 flex items-center gap-3 flex-wrap hover:bg-slate-50/60 transition-colors">
+                    <CheckCircle2 size={16} className="text-emerald-500 flex-shrink-0" />
+                    <div className="flex-1 min-w-[140px]">
+                      <p className="text-sm font-medium text-slate-600">{r.posName || 'Untitled POS'}</p>
+                      <p className="text-xs text-slate-400">{r.restaurantName || '—'}</p>
+                    </div>
+                    <Badge className={TYPE_STYLES[r.type] || 'bg-slate-100 text-slate-600'}>{r.type || '—'}</Badge>
+                    <span className="text-xs text-slate-400 min-w-[80px]">{formatGMV(r.expectedGMV)}</span>
+                    <button onClick={() => toggleRecordComplete(r)} className="text-xs font-medium text-violet-600 hover:text-violet-700 transition">
+                      Reopen
+                    </button>
+                    <button onClick={() => openEdit(r)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 transition">
+                      <Pencil size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {records.length > 0 && (
+          <div className="mt-6 flex justify-end">
+            {!confirmClear ? (
+              <button onClick={() => setConfirmClear(true)} className="text-xs text-slate-400 hover:text-red-500 transition">
+                Clear all data
+              </button>
+            ) : (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500">Delete all {records.length} records for everyone on the team?</span>
+                <button onClick={clearAll} className="text-red-600 font-medium hover:underline">Yes, clear</button>
+                <button onClick={() => setConfirmClear(false)} className="text-slate-400 hover:underline">Cancel</button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Toast */}
+      {toast && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm px-4 py-2 rounded-lg shadow-lg flex items-center gap-2 z-50">
+          <CheckCircle2 size={14} className="text-emerald-400" /> {toast}
+        </div>
+      )}
+
+      {/* Drawer */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end">
+          <div className="absolute inset-0 bg-slate-900/30 transition-opacity" onClick={closeDrawer} />
+          <div className="relative w-full sm:max-w-lg bg-white h-full overflow-y-auto shadow-xl transition-transform">
+            <div className="sticky top-0 bg-white border-b border-slate-100 px-6 py-4 flex items-center justify-between z-10">
+              <div>
+                <h2 className="font-display font-bold text-slate-900">{isNew ? 'Add new POS' : draft.posName || 'Edit POS'}</h2>
+                <div className="flex items-center gap-2 mt-1">
+                  <CompletenessRing percent={draftCompleteness.percent} size={20} />
+                  <span className="text-xs text-slate-500">
+                    {draftCompleteness.percent === 100 ? 'All details complete' : `Missing: ${draftCompleteness.missing.join(', ')}`}
+                  </span>
+                </div>
+              </div>
+              <button onClick={closeDrawer} className="p-2 rounded-lg hover:bg-slate-100 transition">
+                <X size={18} className="text-slate-500" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-6">
+              {/* Overview */}
+              <div className="grid grid-cols-2 gap-4">
+                <div className="col-span-2">
+                  <FieldLabel missing={!draft.posName}>POS name</FieldLabel>
+                  <input
+                    value={draft.posName}
+                    onChange={(e) => setDraft({ ...draft, posName: e.target.value })}
+                    placeholder="e.g. Petpooja"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <FieldLabel missing={!draft.restaurantName}>Restaurant name</FieldLabel>
+                  <div className="relative">
+                    <Store size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      value={draft.restaurantName}
+                      onChange={(e) => setDraft({ ...draft, restaurantName: e.target.value })}
+                      placeholder="e.g. Spice Route"
+                      className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.type}>Type</FieldLabel>
+                  <select
+                    value={draft.type}
+                    onChange={(e) => setDraft({ ...draft, type: e.target.value })}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                  >
+                    {TYPE_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.priority}>Priority</FieldLabel>
+                  <select
+                    value={draft.priority}
+                    onChange={(e) => setDraft({ ...draft, priority: e.target.value })}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                  >
+                    {PRIORITY_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-100 pt-5 grid grid-cols-2 gap-4">
+                <div>
+                  <FieldLabel missing={!draft.dueDate}>Due date</FieldLabel>
+                  <input
+                    type="date"
+                    value={draft.dueDate}
+                    onChange={(e) => setDraft({ ...draft, dueDate: e.target.value })}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.expectedGMV}>Expected GMV (SAR)</FieldLabel>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400">SAR</span>
+                    <input
+                      type="number"
+                      value={draft.expectedGMV}
+                      onChange={(e) => setDraft({ ...draft, expectedGMV: e.target.value })}
+                      placeholder="500000"
+                      className="w-full pl-12 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.status}>Integration status</FieldLabel>
+                  <select
+                    value={draft.status}
+                    onChange={(e) => setDraft({ ...draft, status: e.target.value })}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                  >
+                    {STATUS_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.assignee}>Assignee</FieldLabel>
+                  {!addingAssignee ? (
+                    <div className="relative">
+                      <User size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                      <select
+                        value={draft.assignee}
+                        onChange={(e) => {
+                          if (e.target.value === '__add_new__') {
+                            setAddingAssignee(true);
+                          } else {
+                            setDraft({ ...draft, assignee: e.target.value });
+                          }
+                        }}
+                        className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white appearance-none"
+                      >
+                        <option value="">Unassigned</option>
+                        {assigneeList.map((name) => <option key={name} value={name}>{name}</option>)}
+                        <option value="__add_new__">+ Add new person…</option>
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="flex gap-2">
+                      <input
+                        autoFocus
+                        value={newAssigneeName}
+                        onChange={(e) => setNewAssigneeName(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && addAssignee()}
+                        placeholder="Person's name"
+                        className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                      />
+                      <button onClick={addAssignee} className="px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition">
+                        <Plus size={16} />
+                      </button>
+                      <button onClick={() => { setAddingAssignee(false); setNewAssigneeName(''); }} className="px-3 rounded-lg border border-slate-200 hover:bg-slate-50 transition">
+                        <X size={16} className="text-slate-500" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="border-t border-slate-100 pt-5 space-y-4">
+                <div>
+                  <FieldLabel missing={!draft.posContact}>POS email/phone</FieldLabel>
+                  <input
+                    value={draft.posContact}
+                    onChange={(e) => setDraft({ ...draft, posContact: e.target.value })}
+                    placeholder="contact@pos.com or +91 98765 43210"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                </div>
+                <div>
+                  <FieldLabel missing={!draft.jiraLink}>Jira link</FieldLabel>
+                  <div className="flex gap-2">
+                    <input
+                      value={draft.jiraLink}
+                      onChange={(e) => setDraft({ ...draft, jiraLink: e.target.value })}
+                      placeholder="https://yourteam.atlassian.net/browse/INT-123"
+                      className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                    />
+                    {draft.jiraLink && (
+                      <a href={draft.jiraLink} target="_blank" rel="noopener noreferrer" className="flex items-center justify-center px-3 rounded-lg border border-slate-200 hover:bg-slate-50 transition">
+                        <ExternalLink size={14} className="text-violet-600" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Attachments */}
+              <div className="border-t border-slate-100 pt-5">
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  <Paperclip size={12} /> Attachments (optional)
+                </label>
+                <div className="flex gap-2 mb-2">
+                  <input
+                    value={attachInput}
+                    onChange={(e) => setAttachInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && addAttachment()}
+                    placeholder="Paste file name or link"
+                    className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                  <button onClick={addAttachment} className="px-3 rounded-lg border border-slate-200 hover:bg-violet-50 text-violet-600 transition">
+                    <Plus size={16} />
+                  </button>
+                </div>
+                {draft.attachments && draft.attachments.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {draft.attachments.map((a, i) => (
+                      <span key={i} className="inline-flex items-center gap-1.5 bg-violet-50 text-violet-700 text-xs px-2.5 py-1.5 rounded-lg">
+                        <Paperclip size={11} /> {a}
+                        <button onClick={() => removeAttachment(i)} className="hover:text-red-500 transition">
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Notes */}
+              <div className="border-t border-slate-100 pt-5">
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  <MessageSquare size={12} /> Notes (optional)
+                </label>
+                <div className="flex gap-2 mb-3">
+                  <textarea
+                    value={noteInput}
+                    onChange={(e) => setNoteInput(e.target.value)}
+                    placeholder="Add a comment..."
+                    rows={2}
+                    className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition resize-none"
+                  />
+                  <button onClick={addNote} className="px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition self-end">
+                    <Send size={14} />
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {draft.notes && draft.notes.length > 0 ? draft.notes.map((n) => (
+                    <div key={n.id} className="bg-slate-50 rounded-lg px-3 py-2 group">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm text-slate-700 flex-1">{n.text}</p>
+                        <button onClick={() => removeNote(n.id)} className="opacity-0 group-hover:opacity-100 text-slate-300 hover:text-red-500 transition flex-shrink-0">
+                          <X size={12} />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1 text-xs text-slate-400 mt-1">
+                        <Clock size={10} />
+                        {n.author ? `${n.author} · ` : ''}
+                        {new Date(n.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </div>
+                  )) : (
+                    <p className="text-xs text-slate-400">No notes yet.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="sticky bottom-0 bg-white border-t border-slate-100 px-6 py-4 flex items-center justify-between gap-3">
+              {!isNew ? (
+                <div className="flex items-center gap-4">
+                  {!confirmDelete ? (
+                    <button onClick={() => setConfirmDelete(true)} className="flex items-center gap-1.5 text-red-500 hover:text-red-600 text-sm font-medium transition">
+                      <Trash2 size={14} /> Delete
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-500">Confirm delete?</span>
+                      <button onClick={deleteRecord} className="text-red-600 font-semibold hover:underline">Delete</button>
+                      <button onClick={() => setConfirmDelete(false)} className="text-slate-400 hover:underline">Cancel</button>
+                    </div>
+                  )}
+                  {draft.status === 'Ready for Go Live' && (
+                    <button
+                      onClick={() => toggleRecordComplete(draft)}
+                      className="flex items-center gap-1.5 text-sm font-medium text-emerald-600 hover:text-emerald-700 transition"
+                    >
+                      <CheckCircle2 size={14} /> {draft.completed ? 'Reopen' : 'Mark as completed'}
+                    </button>
+                  )}
+                </div>
+              ) : <span />}
+              <div className="flex items-center gap-2">
+                <button onClick={closeDrawer} className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition">
+                  Cancel
+                </button>
+                <button onClick={saveDraft} className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition">
+                  <Pencil size={14} /> {isNew ? 'Add POS' : 'Save changes'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
