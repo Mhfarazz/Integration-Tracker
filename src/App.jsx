@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Search, Plus, X, ChevronRight, AlertTriangle, Paperclip, ExternalLink,
   Trash2, Pencil, Link2, Store, CalendarDays, User, Clock,
   MessageSquare, Loader2, CheckCircle2, Send, Inbox,
-  ArrowUpDown, Download, Bell, ListChecks, Circle, ChevronDown
+  ArrowUpDown, Download, Bell, ListChecks, Circle, ChevronDown, Upload
 } from 'lucide-react';
+import Papa from 'papaparse';
 import { db } from './firebase';
 import {
-  collection, doc, onSnapshot, setDoc, deleteDoc, arrayUnion,
+  collection, doc, onSnapshot, setDoc, deleteDoc, arrayUnion, writeBatch,
 } from 'firebase/firestore';
 
 const RECORDS_COLLECTION = 'posRecords';
@@ -151,6 +152,130 @@ function exportCSV(list, filterKey) {
   URL.revokeObjectURL(url);
 }
 
+// --- Bulk import (download template / upload CSV) ---
+const IMPORT_COLUMNS = [
+  { label: 'POS Name', key: 'posName' },
+  { label: 'Restaurant Name', key: 'restaurantName' },
+  { label: 'Due Date (YYYY-MM-DD)', key: 'dueDate' },
+  { label: 'Expected GMV (SAR)', key: 'expectedGMV' },
+  { label: 'POS Email/Phone', key: 'posContact' },
+  { label: 'Jira Link', key: 'jiraLink' },
+  { label: 'Status', key: 'status' },
+  { label: 'Priority', key: 'priority' },
+  { label: 'Type (PAT/QSR/Mixed)', key: 'type' },
+  { label: 'Assignee', key: 'assignee' },
+  { label: 'Notes', key: 'notes' },
+];
+
+function normalizeHeader(h) {
+  return (h || '').toLowerCase().replace(/\(.*?\)/g, '').replace(/[^a-z]/g, '');
+}
+
+const HEADER_KEY_BY_NORMALIZED = IMPORT_COLUMNS.reduce((acc, c) => {
+  acc[normalizeHeader(c.label)] = c.key;
+  return acc;
+}, {});
+
+function downloadTemplateCSV() {
+  const headers = IMPORT_COLUMNS.map((c) => c.label);
+  const exampleRow = [
+    'EXAMPLE - delete this row', 'Sample Restaurant', '2026-08-15', '500000',
+    'contact@pos.com', 'https://yourteam.atlassian.net/browse/PW-001',
+    'Pending with Vendor', 'Medium', 'QSR', '', 'Any starting context worth recording',
+  ];
+  const csv = [headers, exampleRow].map((row) => row.map(csvEscape).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'integration-tracker-template.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function matchOption(value, options) {
+  if (!value) return '';
+  const v = String(value).trim().toLowerCase();
+  const found = options.find((o) => o.toLowerCase() === v);
+  return found || '';
+}
+
+function parseImportedRow(rawRow, rowNumber, assigneeList) {
+  const mapped = {};
+  Object.entries(rawRow).forEach(([rawKey, value]) => {
+    const key = HEADER_KEY_BY_NORMALIZED[normalizeHeader(rawKey)];
+    if (key) mapped[key] = typeof value === 'string' ? value.trim() : value;
+  });
+
+  const posName = mapped.posName || '';
+  if (!posName || posName.toUpperCase().startsWith('EXAMPLE')) {
+    return { skip: true };
+  }
+
+  const warnings = [];
+
+  const status = matchOption(mapped.status, STATUS_OPTIONS);
+  if (mapped.status && !status) {
+    warnings.push(`Row ${rowNumber} (${posName}): status "${mapped.status}" not recognized, left blank`);
+  }
+
+  const priority = matchOption(mapped.priority, PRIORITY_OPTIONS);
+  if (mapped.priority && !priority) {
+    warnings.push(`Row ${rowNumber} (${posName}): priority "${mapped.priority}" not recognized, left blank`);
+  }
+
+  const type = matchOption(mapped.type, TYPE_OPTIONS);
+  if (mapped.type && !type) {
+    warnings.push(`Row ${rowNumber} (${posName}): type "${mapped.type}" not recognized, left blank`);
+  }
+
+  const assignee = mapped.assignee || '';
+  const newAssignee = assignee && !assigneeList.includes(assignee) ? assignee : null;
+  if (newAssignee) {
+    warnings.push(`Row ${rowNumber} (${posName}): assignee "${assignee}" wasn't in your list — added it`);
+  }
+
+  let dueDate = '';
+  if (mapped.dueDate) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(mapped.dueDate)) {
+      dueDate = mapped.dueDate;
+    } else {
+      warnings.push(`Row ${rowNumber} (${posName}): due date "${mapped.dueDate}" isn't YYYY-MM-DD, left blank`);
+    }
+  }
+
+  let expectedGMV = '';
+  if (mapped.expectedGMV) {
+    const num = Number(String(mapped.expectedGMV).replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(num) && num > 0) {
+      expectedGMV = String(num);
+    } else {
+      warnings.push(`Row ${rowNumber} (${posName}): GMV "${mapped.expectedGMV}" isn't a valid number, left blank`);
+    }
+  }
+
+  const record = {
+    ...emptyDraft(),
+    posName,
+    restaurantName: mapped.restaurantName || '',
+    dueDate,
+    expectedGMV,
+    posContact: mapped.posContact || '',
+    jiraLink: mapped.jiraLink || '',
+    status: status || emptyDraft().status,
+    priority: priority || emptyDraft().priority,
+    type: type || emptyDraft().type,
+    assignee,
+    notes: mapped.notes
+      ? [{ id: generateId(), text: mapped.notes, timestamp: new Date().toISOString() }]
+      : [],
+  };
+
+  return { skip: false, record, warnings, newAssignee };
+}
+
 function getCompleteness(record) {
   const missing = REQUIRED_FIELDS.filter(
     (f) => !record[f.key] || String(record[f.key]).trim() === ''
@@ -178,6 +303,18 @@ function formatDate(value) {
   const d = new Date(value + 'T00:00:00');
   if (Number.isNaN(d.getTime())) return value;
   return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function timeAgo(iso) {
+  if (!iso) return '';
+  const diffMs = Date.now() - new Date(iso).getTime();
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
 }
 
 function isOverdue(record) {
@@ -262,7 +399,11 @@ export default function App() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [toast, setToast] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [clearConfirmText, setClearConfirmText] = useState('');
   const [showCompletedRecords, setShowCompletedRecords] = useState(false);
+  const fileInputRef = useRef(null);
+  const [importing, setImporting] = useState(false);
+  const [importSummary, setImportSummary] = useState(null); // { addedCount, skippedCount, warnings }
   const [activeFilter, setActiveFilter] = useState(null); // null | 'readyLive' | 'incomplete' | 'ongoing'
   const [assigneeList, setAssigneeList] = useState(DEFAULT_ASSIGNEES);
   const [addingAssignee, setAddingAssignee] = useState(false);
@@ -490,6 +631,75 @@ export default function App() {
     }
   };
 
+  // --- Bulk import ---
+  const triggerFileInput = () => fileInputRef.current?.click();
+
+  const processImportedRows = async (rows) => {
+    const now = new Date().toISOString();
+    const newRecords = [];
+    const newAssignees = [];
+    let warnings = [];
+    let skipped = 0;
+
+    rows.forEach((row, idx) => {
+      const result = parseImportedRow(row, idx + 2, assigneeList); // +2 = header row + 1-indexing
+      if (result.skip) {
+        skipped++;
+        return;
+      }
+      newRecords.push({ ...result.record, id: generateId(), createdAt: now, updatedAt: now });
+      if (result.newAssignee && !newAssignees.includes(result.newAssignee)) newAssignees.push(result.newAssignee);
+      warnings = warnings.concat(result.warnings);
+    });
+
+    if (newRecords.length === 0) {
+      showToast('No valid rows found in that file');
+      setImportSummary({ addedCount: 0, skippedCount: skipped, warnings });
+      return;
+    }
+
+    try {
+      const batch = writeBatch(db);
+      newRecords.forEach((r) => {
+        batch.set(doc(db, RECORDS_COLLECTION, r.id), r);
+      });
+      await batch.commit();
+
+      if (newAssignees.length) {
+        const assigneesRef = doc(db, ...ASSIGNEES_DOC_PATH);
+        await setDoc(assigneesRef, { list: arrayUnion(...newAssignees) }, { merge: true });
+      }
+
+      setImportSummary({ addedCount: newRecords.length, skippedCount: skipped, warnings });
+      showToast(`Imported ${newRecords.length} POS`);
+    } catch (e) {
+      console.error(e);
+      showToast('Import failed — check your connection');
+    }
+  };
+
+  const handleFileSelected = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImporting(true);
+    setImportSummary(null);
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: async (results) => {
+        await processImportedRows(results.data);
+        setImporting(false);
+        e.target.value = '';
+      },
+      error: (err) => {
+        console.error(err);
+        showToast('Failed to read that CSV file');
+        setImporting(false);
+        e.target.value = '';
+      },
+    });
+  };
+
   const clearAll = async () => {
     try {
       await Promise.all(records.map((r) => deleteDoc(doc(db, RECORDS_COLLECTION, r.id))));
@@ -666,6 +876,26 @@ export default function App() {
                   className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
                 />
               </div>
+              <div className="flex items-center gap-1 border border-slate-200 rounded-lg p-1">
+                <button
+                  onClick={downloadTemplateCSV}
+                  title="Download a CSV template to fill in and re-upload"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-md transition"
+                >
+                  <Download size={13} /> Template
+                </button>
+                <div className="w-px h-4 bg-slate-200" />
+                <button
+                  onClick={triggerFileInput}
+                  disabled={importing}
+                  title="Upload a filled-in CSV to bulk-add POS"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-violet-600 hover:bg-violet-50 rounded-md transition disabled:opacity-50"
+                >
+                  {importing ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                  {importing ? 'Importing...' : 'Import CSV'}
+                </button>
+                <input ref={fileInputRef} type="file" accept=".csv" onChange={handleFileSelected} className="hidden" />
+              </div>
               <button
                 onClick={openNew}
                 className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 active:scale-[0.98] text-white text-sm font-medium px-4 py-2 rounded-lg transition"
@@ -741,6 +971,34 @@ export default function App() {
       </div>
 
       <div className="max-w-6xl mx-auto px-5 sm:px-8 py-6">
+        {/* Import summary */}
+        {importSummary && (
+          <div className="mb-6 border border-violet-100 rounded-2xl overflow-hidden">
+            <div className="bg-violet-50/60 px-5 py-3 flex items-start justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-slate-800">
+                  Imported {importSummary.addedCount} POS
+                  {importSummary.skippedCount > 0 && ` · skipped ${importSummary.skippedCount} row(s)`}
+                  {importSummary.warnings.length > 0 && ` · ${importSummary.warnings.length} warning(s)`}
+                </p>
+                {importSummary.warnings.length > 0 && (
+                  <ul className="mt-2 space-y-1">
+                    {importSummary.warnings.slice(0, 10).map((w, i) => (
+                      <li key={i} className="text-xs text-amber-700">{w}</li>
+                    ))}
+                    {importSummary.warnings.length > 10 && (
+                      <li className="text-xs text-slate-400">+ {importSummary.warnings.length - 10} more — see browser console for the full list</li>
+                    )}
+                  </ul>
+                )}
+              </div>
+              <button onClick={() => setImportSummary(null)} className="p-1 rounded-lg hover:bg-white/60 text-slate-400 hover:text-slate-600 transition flex-shrink-0">
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Key Tasks */}
         <div className="mb-6 border border-violet-100 rounded-2xl overflow-hidden">
           <div className="bg-violet-50/60 px-5 py-3 flex items-center justify-between">
@@ -1070,6 +1328,9 @@ export default function App() {
                         </td>
                         <td className="px-4 py-3">
                           <Badge className={STATUS_STYLES[r.status] || 'bg-slate-100 text-slate-600'}>{r.status || '—'}</Badge>
+                          {r.jiraStatus && (
+                            <p className="text-xs text-slate-400 mt-1 whitespace-nowrap">Jira ticket: {r.jiraStatus}</p>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <Badge className={PRIORITY_STYLES[r.priority] || 'bg-slate-100 text-slate-600'}>{r.priority || '—'}</Badge>
@@ -1153,9 +1414,25 @@ export default function App() {
               </button>
             ) : (
               <div className="flex items-center gap-2 text-xs">
-                <span className="text-slate-500">Delete all {records.length} records for everyone on the team?</span>
-                <button onClick={clearAll} className="text-red-600 font-medium hover:underline">Yes, clear</button>
-                <button onClick={() => setConfirmClear(false)} className="text-slate-400 hover:underline">Cancel</button>
+                <span className="text-slate-500">
+                  This permanently deletes all {records.length} POS records for the whole team. Type <strong>DELETE</strong> to confirm:
+                </span>
+                <input
+                  value={clearConfirmText}
+                  onChange={(e) => setClearConfirmText(e.target.value)}
+                  placeholder="DELETE"
+                  className="px-2 py-1 text-xs rounded border border-slate-200 focus-ring w-24"
+                />
+                <button
+                  onClick={() => { clearAll(); setClearConfirmText(''); }}
+                  disabled={clearConfirmText !== 'DELETE'}
+                  className={`font-medium transition ${clearConfirmText === 'DELETE' ? 'text-red-600 hover:underline' : 'text-slate-300 cursor-not-allowed'}`}
+                >
+                  Confirm delete
+                </button>
+                <button onClick={() => { setConfirmClear(false); setClearConfirmText(''); }} className="text-slate-400 hover:underline">
+                  Cancel
+                </button>
               </div>
             )}
           </div>
@@ -1335,6 +1612,15 @@ export default function App() {
                       </a>
                     )}
                   </div>
+                  {draft.jiraLink && draft.jiraStatus && (
+                    <div className="flex items-center gap-1.5 mt-2 text-xs">
+                      <span className="text-slate-400">Jira status:</span>
+                      <Badge className="bg-slate-100 text-slate-700">{draft.jiraStatus}</Badge>
+                      {draft.jiraStatusSyncedAt && (
+                        <span className="text-slate-400">· synced {timeAgo(draft.jiraStatusSyncedAt)}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
