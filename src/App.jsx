@@ -105,6 +105,7 @@ function emptyTaskDraft() {
     priority: 'Medium',
     links: [],
     completed: false,
+    comments: [],
     createdAt: null,
     updatedAt: null,
   };
@@ -422,6 +423,7 @@ export default function App() {
   const [taskDraft, setTaskDraft] = useState(emptyTaskDraft());
   const [isNewTask, setIsNewTask] = useState(true);
   const [taskLinkInput, setTaskLinkInput] = useState('');
+  const [taskCommentInput, setTaskCommentInput] = useState('');
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState(null);
   const [showCompletedTasks, setShowCompletedTasks] = useState(false);
 
@@ -739,19 +741,22 @@ export default function App() {
     setTaskDraft(emptyTaskDraft());
     setIsNewTask(true);
     setTaskLinkInput('');
+    setTaskCommentInput('');
     setTaskFormOpen(true);
   };
 
   const openEditTask = (task) => {
-    setTaskDraft({ ...task, links: [...(task.links || [])] });
+    setTaskDraft({ ...task, links: [...(task.links || [])], comments: [...(task.comments || [])] });
     setIsNewTask(false);
     setTaskLinkInput('');
+    setTaskCommentInput('');
     setTaskFormOpen(true);
   };
 
   const closeTaskForm = () => {
     setTaskFormOpen(false);
     setTaskLinkInput('');
+    setTaskCommentInput('');
   };
 
   const addTaskLink = () => {
@@ -763,6 +768,18 @@ export default function App() {
 
   const removeTaskLink = (idx) => {
     setTaskDraft((d) => ({ ...d, links: d.links.filter((_, i) => i !== idx) }));
+  };
+
+  const addTaskComment = () => {
+    const val = taskCommentInput.trim();
+    if (!val) return;
+    const comment = { id: generateId(), text: val, timestamp: new Date().toISOString() };
+    setTaskDraft((d) => ({ ...d, comments: [comment, ...(d.comments || [])] }));
+    setTaskCommentInput('');
+  };
+
+  const removeTaskComment = (id) => {
+    setTaskDraft((d) => ({ ...d, comments: (d.comments || []).filter((c) => c.id !== id) }));
   };
 
   const saveTask = async () => {
@@ -1054,7 +1071,8 @@ export default function App() {
                   <div className="flex flex-wrap gap-2 mt-2">
                     {taskDraft.links.map((url, i) => (
                       <span key={i} className="inline-flex items-center gap-1.5 bg-violet-50 text-violet-700 text-xs px-2.5 py-1.5 rounded-lg max-w-xs truncate">
-                        <Link2 size={11} className="flex-shrink-0" /> <span className="truncate">{url}</span>
+                        <Link2 size={11} className="flex-shrink-0" />
+                        <a href={url} target="_blank" rel="noopener noreferrer" className="truncate hover:underline">{url}</a>
                         <button onClick={() => removeTaskLink(i)} className="hover:text-red-500 transition flex-shrink-0">
                           <X size={12} />
                         </button>
@@ -1063,6 +1081,43 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              <div className="border-t border-slate-100 pt-3">
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
+                  <MessageSquare size={12} /> Comments
+                </label>
+                <div className="flex gap-2 mb-3">
+                  <textarea
+                    value={taskCommentInput}
+                    onChange={(e) => setTaskCommentInput(e.target.value)}
+                    placeholder="Add a comment..."
+                    rows={2}
+                    className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition resize-none"
+                  />
+                  <button onClick={addTaskComment} className="px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition self-end">
+                    <Send size={14} />
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-40 overflow-y-auto">
+                  {taskDraft.comments && taskDraft.comments.length > 0 ? taskDraft.comments.map((c) => (
+                    <div key={c.id} className="bg-slate-50 rounded-lg px-3 py-2 group">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm text-slate-700 flex-1">{c.text}</p>
+                        <button onClick={() => removeTaskComment(c.id)} className="opacity-0 group-hover:opacity-100 text-slate-300 hover:text-red-500 transition flex-shrink-0">
+                          <X size={12} />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1 text-xs text-slate-400 mt-1">
+                        <Clock size={10} />
+                        {new Date(c.timestamp).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </div>
+                  )) : (
+                    <p className="text-xs text-slate-400">No comments yet.</p>
+                  )}
+                </div>
+              </div>
+
               <div className="flex justify-end gap-2">
                 <button onClick={closeTaskForm} className="px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition">
                   Cancel
@@ -1109,6 +1164,15 @@ export default function App() {
                     </div>
                   )}
                   <DaysOpenBadge createdAt={t.createdAt} />
+                  {(t.comments || []).length > 0 && (
+                    <button
+                      onClick={() => openEditTask(t)}
+                      title={`${t.comments.length} comment(s)`}
+                      className="flex items-center gap-1 text-xs text-slate-400 hover:text-violet-600 transition"
+                    >
+                      <MessageSquare size={13} /> {t.comments.length}
+                    </button>
+                  )}
                   <button onClick={() => openEditTask(t)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 transition">
                     <Pencil size={13} />
                   </button>
