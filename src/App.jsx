@@ -3,18 +3,28 @@ import {
   Search, Plus, X, ChevronRight, AlertTriangle, Paperclip, ExternalLink,
   Trash2, Pencil, Link2, Store, CalendarDays, User, Clock,
   MessageSquare, Loader2, CheckCircle2, Send, Inbox,
-  ArrowUpDown, Download, Bell, ListChecks, Circle, ChevronDown, Upload
+  ArrowUpDown, Download, Bell, ListChecks, Circle, ChevronDown, Upload,
+  ArrowLeft, ClipboardList, Globe, ShieldCheck, LogOut,
+  KeyRound, Monitor, Server, Eye, EyeOff, Copy
 } from 'lucide-react';
 import Papa from 'papaparse';
-import { db } from './firebase';
+import { db, auth, googleProvider } from './firebase';
 import {
   collection, doc, onSnapshot, setDoc, deleteDoc, arrayUnion, writeBatch,
 } from 'firebase/firestore';
+import { onAuthStateChanged, signInWithPopup, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+
+// TODO: replace with your real Google Workspace domain (e.g. 'qlub.com').
+// Google sign-ins outside this domain get signed back out automatically.
+const ALLOWED_EMAIL_DOMAIN = 'qlub.io';
 
 const RECORDS_COLLECTION = 'posRecords';
 const ASSIGNEES_DOC_PATH = ['meta', 'assignees'];
+const COUNTRIES_DOC_PATH = ['meta', 'countries'];
 const KEY_TASKS_COLLECTION = 'keyTasks';
 const INCOMING_REQUESTS_COLLECTION = 'incomingRequests';
+const NEW_INTEGRATIONS_COLLECTION = 'newIntegrationRequests';
+const VAULT_COLLECTION = 'posVault';
 
 const REQUIRED_FIELDS = [
   { key: 'posName', label: 'POS name' },
@@ -71,6 +81,77 @@ const DEFAULT_ASSIGNEES = [
   'Mohammed Faraz',
   'Emad Babkr',
 ];
+
+// --- New Onboardings (separate lightweight log, its own page) ---
+const NI_PRODUCT_OPTIONS = ['QSR', 'PAT', 'Mixed', 'Tablet Solution', 'SoftPOS'];
+const NI_PRODUCT_STYLES = {
+  QSR: 'bg-indigo-50 text-indigo-700',
+  PAT: 'bg-violet-50 text-violet-700',
+  Mixed: 'bg-gradient-to-r from-violet-100 to-indigo-100 text-violet-700',
+  'Tablet Solution': 'bg-cyan-50 text-cyan-700',
+  SoftPOS: 'bg-pink-50 text-pink-700',
+};
+
+const NI_STATUS_OPTIONS = ['New', 'In Progress', 'Blocked', 'Completed'];
+const NI_STATUS_STYLES = {
+  New: 'bg-blue-50 text-blue-700',
+  'In Progress': 'bg-amber-50 text-amber-700',
+  Blocked: 'bg-red-50 text-red-700',
+  Completed: 'bg-emerald-50 text-emerald-700',
+};
+
+const NI_INTEGRATED_BY_OPTIONS = ['Tech team', 'Mohammed Faraz', 'Mohammed Ahmed'];
+const DEFAULT_COUNTRIES = ['KSA', 'KW', 'BH', 'EG', 'JO'];
+
+function emptyNiDraft() {
+  return {
+    id: null,
+    requestDate: '',
+    restaurant: '',
+    pos: '',
+    country: 'KSA',
+    product: 'QSR',
+    status: 'New',
+    completionDate: '',
+    integratedBy: 'Tech team',
+    comments: '',
+    createdAt: null,
+    updatedAt: null,
+  };
+}
+
+// --- POS Vault (separate page, stores access credentials) ---
+const VAULT_TYPES = [
+  { key: 'remote', label: 'AnyDesk / TeamViewer Access', icon: Monitor },
+  { key: 'pos', label: 'POS Credentials', icon: Store },
+  { key: 'emc', label: 'EMC Access', icon: Server },
+];
+const VAULT_TYPE_LABELS = VAULT_TYPES.reduce((acc, t) => { acc[t.key] = t.label; return acc; }, {});
+const VAULT_TYPE_STYLES = {
+  remote: 'bg-blue-50 text-blue-700',
+  pos: 'bg-violet-50 text-violet-700',
+  emc: 'bg-amber-50 text-amber-700',
+};
+
+function emptyVaultDraft(type) {
+  return {
+    id: null,
+    type: type || '',
+    restaurant: '',
+    country: 'KSA',
+    remoteId: '',
+    remotePassword: '',
+    posName: '',
+    baseUrl: '',
+    posUsername: '',
+    posPassword: '',
+    emcUsername: '',
+    emcShortname: '',
+    emcPassword: '',
+    createdAt: null,
+    updatedAt: null,
+  };
+}
 
 function generateId() {
   return `pos_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -147,6 +228,35 @@ function exportCSV(list, filterKey) {
   const a = document.createElement('a');
   a.href = url;
   a.download = `integration-tracker-${EXPORT_FILE_NAMES[filterKey] || 'export'}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function buildNiCSV(list) {
+  const headers = ['Request Date', 'Restaurant Unique', 'POS', 'Country', 'Product', 'Status', 'Completion Date', 'Integrated By', 'Comments'];
+  const rows = list.map((r) => [
+    formatDate(r.requestDate),
+    r.restaurant || '',
+    r.pos || '',
+    r.country || '',
+    r.product || '',
+    r.status || '',
+    formatDate(r.completionDate),
+    r.integratedBy || '',
+    r.comments || '',
+  ]);
+  return [headers, ...rows].map((row) => row.map(csvEscape).join(',')).join('\n');
+}
+
+function exportNiCSV(list) {
+  const csv = buildNiCSV(list);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'new-onboardings.csv';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -380,6 +490,37 @@ function FieldLabel({ children, missing }) {
   );
 }
 
+function PasswordField({ label, value, onChange, placeholder, missing }) {
+  const [reveal, setReveal] = useState(false);
+  const copy = () => {
+    if (!value) return;
+    navigator.clipboard?.writeText(value).catch(() => {});
+  };
+  return (
+    <div>
+      <FieldLabel missing={missing}>{label}</FieldLabel>
+      <div className="relative">
+        <input
+          type={reveal ? 'text' : 'password'}
+          value={value}
+          onChange={onChange}
+          placeholder={placeholder}
+          autoComplete="off"
+          className="w-full pl-3 pr-16 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+        />
+        <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+          <button type="button" onClick={() => setReveal((v) => !v)} className="p-1 rounded hover:bg-slate-100 text-slate-400 transition" title={reveal ? 'Hide' : 'Show'}>
+            {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
+          </button>
+          <button type="button" onClick={copy} className="p-1 rounded hover:bg-slate-100 text-slate-400 transition" title="Copy">
+            <Copy size={14} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function DaysOpenBadge({ createdAt }) {
   const days = daysOpen(createdAt);
   let cls = 'bg-slate-100 text-slate-600';
@@ -388,7 +529,119 @@ function DaysOpenBadge({ createdAt }) {
   return <Badge className={cls}>{days === 0 ? 'Opened today' : `Open ${days}d`}</Badge>;
 }
 
+function GoogleIcon({ size = 18 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48">
+      <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.6 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.1 8 3l6-6C34.9 5.1 29.8 3 24 3 12.4 3 3 12.4 3 24s9.4 21 21 21 21-9.4 21-21c0-1.2-.1-2.4-.4-3.5z" />
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.6 15.9 18.9 13 24 13c3.1 0 5.8 1.1 8 3l6-6C34.9 5.1 29.8 3 24 3c-7.5 0-14 4.2-17.7 10.7z" />
+      <path fill="#4CAF50" d="M24 45c5.7 0 10.7-1.9 14.6-5.2l-6.7-5.5C29.7 36 26.9 37 24 37c-5.3 0-9.7-3.4-11.3-8l-6.6 5.1C9.9 40.6 16.4 45 24 45z" />
+      <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.3-2.3 4.3-4.2 5.7l6.7 5.5C41.4 36.4 45 30.7 45 24c0-1.2-.1-2.4-.4-3.5z" />
+    </svg>
+  );
+}
+
+function SignInScreen({
+  onGoogleSignIn, onPasswordSignIn, error,
+  pwEmail, setPwEmail, pwPassword, setPwPassword, pwLoading,
+  showPasswordSignIn, setShowPasswordSignIn,
+}) {
+  return (
+    <div className="min-h-screen w-full bg-white flex items-center justify-center px-4">
+      <div className="w-full max-w-sm">
+        <div className="flex items-center gap-3 mb-6">
+          <div className="w-11 h-11 rounded-xl bg-violet-600 flex items-center justify-center flex-shrink-0">
+            <ShieldCheck size={22} className="text-white" />
+          </div>
+          <div>
+            <p className="font-display font-bold text-slate-900 leading-tight">Integration Tracker</p>
+            <p className="text-xs text-slate-400">Access Portal</p>
+          </div>
+        </div>
+
+        <div className="border border-slate-200 rounded-2xl p-6">
+          <h1 className="font-display font-bold text-xl text-slate-900 mb-1">Sign in</h1>
+          <p className="text-sm text-slate-500 mb-5">Use your @{ALLOWED_EMAIL_DOMAIN} Google account.</p>
+
+          <button
+            onClick={onGoogleSignIn}
+            className="w-full flex items-center justify-center gap-3 border border-slate-200 hover:bg-slate-50 rounded-xl px-4 py-3 text-sm font-medium text-slate-700 transition"
+          >
+            <GoogleIcon /> Continue with Google
+          </button>
+
+          {error && <p className="text-xs text-red-500 mt-3">{error}</p>}
+
+          <div className="border-t border-slate-100 mt-5 pt-4">
+            <button
+              onClick={() => setShowPasswordSignIn((v) => !v)}
+              className="text-xs text-slate-400 hover:text-slate-600 transition flex items-center gap-1"
+            >
+              <ChevronRight size={12} className={`transition-transform ${showPasswordSignIn ? 'rotate-90' : ''}`} />
+              Super-admin password sign-in
+            </button>
+            {showPasswordSignIn && (
+              <form onSubmit={onPasswordSignIn} className="mt-3 space-y-2">
+                <input
+                  type="email"
+                  value={pwEmail}
+                  onChange={(e) => setPwEmail(e.target.value)}
+                  placeholder="Email"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                />
+                <input
+                  type="password"
+                  value={pwPassword}
+                  onChange={(e) => setPwPassword(e.target.value)}
+                  placeholder="Password"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                />
+                <button
+                  type="submit"
+                  disabled={pwLoading}
+                  className="w-full bg-slate-800 hover:bg-slate-900 text-white text-sm font-medium py-2 rounded-lg transition disabled:opacity-50"
+                >
+                  {pwLoading ? 'Signing in...' : 'Sign in'}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+
+        <p className="text-center text-xs text-slate-300 mt-5">Integration Tracker · Access Portal</p>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState('');
+  const [showPasswordSignIn, setShowPasswordSignIn] = useState(false);
+  const [pwEmail, setPwEmail] = useState('');
+  const [pwPassword, setPwPassword] = useState('');
+  const [pwLoading, setPwLoading] = useState(false);
+
+  const [currentView, setCurrentView] = useState('tracker'); // 'tracker' | 'newIntegrations' | 'vault'
+
+  // New Onboardings (separate page)
+  const [newIntegrations, setNewIntegrations] = useState([]);
+  const [niDrawerOpen, setNiDrawerOpen] = useState(false);
+  const [niDraft, setNiDraft] = useState(emptyNiDraft());
+  const [isNewNi, setIsNewNi] = useState(true);
+  const [confirmDeleteNi, setConfirmDeleteNi] = useState(false);
+  const [countryList, setCountryList] = useState(DEFAULT_COUNTRIES);
+  const [addingCountry, setAddingCountry] = useState(false);
+  const [newCountryName, setNewCountryName] = useState('');
+
+  // POS Vault (separate page)
+  const [vaultItems, setVaultItems] = useState([]);
+  const [vaultDrawerOpen, setVaultDrawerOpen] = useState(false);
+  const [vaultStep, setVaultStep] = useState('type'); // 'type' | 'form'
+  const [vaultDraft, setVaultDraft] = useState(emptyVaultDraft());
+  const [isNewVault, setIsNewVault] = useState(true);
+  const [confirmDeleteVault, setConfirmDeleteVault] = useState(false);
+
   const [records, setRecords] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [search, setSearch] = useState('');
@@ -431,8 +684,51 @@ export default function App() {
   const [incomingRequests, setIncomingRequests] = useState([]);
   const [requestsPanelOpen, setRequestsPanelOpen] = useState(false);
 
-  // --- Real-time data ---
+  // --- Auth ---
   useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthLoading(false);
+    });
+    return () => unsub();
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError('');
+    try {
+      googleProvider.setCustomParameters({ hd: ALLOWED_EMAIL_DOMAIN });
+      const result = await signInWithPopup(auth, googleProvider);
+      const email = result.user.email || '';
+      if (ALLOWED_EMAIL_DOMAIN && ALLOWED_EMAIL_DOMAIN !== 'yourcompany.com' && !email.endsWith('@' + ALLOWED_EMAIL_DOMAIN)) {
+        await signOut(auth);
+        setAuthError(`Please sign in with your @${ALLOWED_EMAIL_DOMAIN} Google account.`);
+      }
+    } catch (e) {
+      setAuthError('Could not sign in. Please try again.');
+      console.error(e);
+    }
+  };
+
+  const handlePasswordSignIn = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setPwLoading(true);
+    try {
+      await signInWithEmailAndPassword(auth, pwEmail.trim(), pwPassword);
+    } catch (err) {
+      setAuthError('Invalid email or password.');
+      console.error(err);
+    } finally {
+      setPwLoading(false);
+    }
+  };
+
+  const handleSignOut = () => signOut(auth);
+
+  // --- Real-time data (only once signed in) ---
+  useEffect(() => {
+    if (!user) return;
+
     const unsubRecords = onSnapshot(
       collection(db, RECORDS_COLLECTION),
       (snap) => {
@@ -460,6 +756,20 @@ export default function App() {
       (err) => console.error('Assignees listener error', err)
     );
 
+    const countriesRef = doc(db, ...COUNTRIES_DOC_PATH);
+    const unsubCountries = onSnapshot(
+      countriesRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.list) && data.list.length) setCountryList(data.list);
+        } else {
+          setDoc(countriesRef, { list: DEFAULT_COUNTRIES }).catch((e) => console.error(e));
+        }
+      },
+      (err) => console.error('Countries listener error', err)
+    );
+
     const unsubTasks = onSnapshot(
       collection(db, KEY_TASKS_COLLECTION),
       (snap) => {
@@ -480,13 +790,36 @@ export default function App() {
       (err) => console.error('Incoming requests listener error', err)
     );
 
+    const unsubNewIntegrations = onSnapshot(
+      collection(db, NEW_INTEGRATIONS_COLLECTION),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        list.sort((a, b) => new Date(b.requestDate || 0) - new Date(a.requestDate || 0));
+        setNewIntegrations(list);
+      },
+      (err) => console.error('New integrations listener error', err)
+    );
+
+    const unsubVault = onSnapshot(
+      collection(db, VAULT_COLLECTION),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        list.sort((a, b) => (a.restaurant || '').localeCompare(b.restaurant || ''));
+        setVaultItems(list);
+      },
+      (err) => console.error('Vault listener error', err)
+    );
+
     return () => {
       unsubRecords();
       unsubAssignees();
+      unsubCountries();
       unsubTasks();
       unsubRequests();
+      unsubNewIntegrations();
+      unsubVault();
     };
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     if (activeFilter !== 'ongoing') setStatusTab('All');
@@ -630,6 +963,139 @@ export default function App() {
     } catch (e) {
       console.error(e);
       showToast('Failed to update');
+    }
+  };
+
+  // --- New Onboardings ---
+  const persistCountry = (code) => {
+    const countriesRef = doc(db, ...COUNTRIES_DOC_PATH);
+    setDoc(countriesRef, { list: arrayUnion(code) }, { merge: true }).catch((e) =>
+      console.error('Failed to save country', e)
+    );
+  };
+
+  const addCountry = () => {
+    const code = newCountryName.trim().toUpperCase();
+    if (!code) return;
+    if (!countryList.includes(code)) persistCountry(code);
+    setNiDraft((d) => ({ ...d, country: code }));
+    setNewCountryName('');
+    setAddingCountry(false);
+  };
+
+  const openNiForm = () => {
+    setNiDraft(emptyNiDraft());
+    setIsNewNi(true);
+    setConfirmDeleteNi(false);
+    setAddingCountry(false);
+    setNewCountryName('');
+    setNiDrawerOpen(true);
+  };
+
+  const openEditNi = (item) => {
+    setNiDraft({ ...item });
+    setIsNewNi(false);
+    setConfirmDeleteNi(false);
+    setAddingCountry(false);
+    setNewCountryName('');
+    setNiDrawerOpen(true);
+  };
+
+  const closeNiDrawer = () => {
+    setNiDrawerOpen(false);
+    setConfirmDeleteNi(false);
+    setAddingCountry(false);
+    setNewCountryName('');
+  };
+
+  const saveNi = async () => {
+    if (!niDraft.restaurant.trim()) {
+      showToast('Restaurant unique is required');
+      return;
+    }
+    const now = new Date().toISOString();
+    try {
+      if (isNewNi) {
+        const id = generateId();
+        await setDoc(doc(db, NEW_INTEGRATIONS_COLLECTION, id), { ...niDraft, id, createdAt: now, updatedAt: now });
+      } else {
+        await setDoc(doc(db, NEW_INTEGRATIONS_COLLECTION, niDraft.id), { ...niDraft, updatedAt: now });
+      }
+      showToast(isNewNi ? 'Onboarding added' : 'Onboarding updated');
+      closeNiDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to save');
+    }
+  };
+
+  const deleteNi = async () => {
+    try {
+      await deleteDoc(doc(db, NEW_INTEGRATIONS_COLLECTION, niDraft.id));
+      showToast('Onboarding removed');
+      closeNiDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to delete');
+    }
+  };
+
+  // --- POS Vault ---
+  const openVaultForm = () => {
+    setVaultDraft(emptyVaultDraft());
+    setIsNewVault(true);
+    setConfirmDeleteVault(false);
+    setVaultStep('type');
+    setVaultDrawerOpen(true);
+  };
+
+  const selectVaultType = (type) => {
+    setVaultDraft((d) => ({ ...d, type }));
+    setVaultStep('form');
+  };
+
+  const openEditVault = (item) => {
+    setVaultDraft({ ...item });
+    setIsNewVault(false);
+    setConfirmDeleteVault(false);
+    setVaultStep('form');
+    setVaultDrawerOpen(true);
+  };
+
+  const closeVaultDrawer = () => {
+    setVaultDrawerOpen(false);
+    setConfirmDeleteVault(false);
+  };
+
+  const saveVault = async () => {
+    if (!vaultDraft.restaurant.trim()) {
+      showToast('Restaurant unique is required');
+      return;
+    }
+    const now = new Date().toISOString();
+    try {
+      if (isNewVault) {
+        const id = generateId();
+        await setDoc(doc(db, VAULT_COLLECTION, id), { ...vaultDraft, id, createdAt: now, updatedAt: now });
+      } else {
+        await setDoc(doc(db, VAULT_COLLECTION, vaultDraft.id), { ...vaultDraft, updatedAt: now });
+      }
+      showToast(isNewVault ? 'Credential added' : 'Credential updated');
+      closeVaultDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to save');
+    }
+  };
+
+  const deleteVault = async () => {
+    try {
+      await deleteDoc(doc(db, VAULT_COLLECTION, vaultDraft.id));
+      showToast('Credential removed');
+      closeVaultDrawer();
+    } catch (e) {
+      console.error(e);
+      showToast('Failed to delete');
     }
   };
 
@@ -863,6 +1329,603 @@ export default function App() {
 
   const draftCompleteness = getCompleteness(draft);
 
+  if (authLoading) {
+    return (
+      <div className="min-h-screen w-full bg-white flex items-center justify-center text-slate-400 gap-2">
+        <Loader2 size={20} className="animate-spin" /> Loading...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <SignInScreen
+        onGoogleSignIn={handleGoogleSignIn}
+        onPasswordSignIn={handlePasswordSignIn}
+        error={authError}
+        pwEmail={pwEmail}
+        setPwEmail={setPwEmail}
+        pwPassword={pwPassword}
+        setPwPassword={setPwPassword}
+        pwLoading={pwLoading}
+        showPasswordSignIn={showPasswordSignIn}
+        setShowPasswordSignIn={setShowPasswordSignIn}
+      />
+    );
+  }
+
+  if (currentView === 'newIntegrations') {
+    return (
+      <div className="min-h-screen w-full bg-white" style={{ fontFamily: "'Inter', ui-sans-serif, system-ui, sans-serif" }}>
+        <div className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-violet-100">
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 py-4 flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-3">
+              <button onClick={() => setCurrentView('tracker')} className="p-2 rounded-lg hover:bg-slate-100 transition" title="Back to tracker">
+                <ArrowLeft size={18} className="text-slate-500" />
+              </button>
+              <div>
+                <h1 className="font-display font-bold text-lg text-slate-900 leading-tight">New Onboardings</h1>
+                <p className="text-xs text-slate-400">{newIntegrations.length} logged</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {newIntegrations.length > 0 && (
+                <button
+                  onClick={() => exportNiCSV(newIntegrations)}
+                  className="flex items-center gap-1.5 text-xs font-medium text-violet-600 hover:text-violet-700 border border-violet-200 hover:bg-violet-50 rounded-lg px-3 py-2 transition"
+                >
+                  <Download size={14} /> Export CSV
+                </button>
+              )}
+              <button
+                onClick={openNiForm}
+                className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+              >
+                <Plus size={16} /> Add Onboarding
+              </button>
+              <button onClick={handleSignOut} title="Sign out" className="p-2 rounded-lg hover:bg-slate-100 transition">
+                <LogOut size={16} className="text-slate-400" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 py-6">
+          {newIntegrations.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-24 text-center border border-dashed border-violet-200 rounded-2xl">
+              <div className="w-14 h-14 rounded-full bg-violet-50 flex items-center justify-center mb-4">
+                <ClipboardList size={24} className="text-violet-400" />
+              </div>
+              <h3 className="font-display font-semibold text-slate-800 mb-1">No onboardings logged yet</h3>
+              <p className="text-sm text-slate-500 mb-5 max-w-sm">Log a new onboarding to start tracking it here.</p>
+              <button onClick={openNiForm} className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition">
+                <Plus size={16} /> Add Onboarding
+              </button>
+            </div>
+          ) : (
+            <div className="border border-slate-100 rounded-2xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="bg-violet-50/60 text-left text-xs font-semibold text-violet-700 uppercase tracking-wide">
+                      <th className="px-4 py-3">Restaurant / POS</th>
+                      <th className="px-4 py-3">Country</th>
+                      <th className="px-4 py-3">Product</th>
+                      <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Request date</th>
+                      <th className="px-4 py-3">Completion date</th>
+                      <th className="px-4 py-3">Integrated by</th>
+                      <th className="px-4 py-3 w-8"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {newIntegrations.map((r) => (
+                      <tr key={r.id} onClick={() => openEditNi(r)} className="cursor-pointer hover:bg-violet-50/40 transition-colors">
+                        <td className="px-4 py-3">
+                          <p className="font-medium text-slate-800">{r.restaurant || 'Untitled'}</p>
+                          {r.pos && (
+                            <p className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
+                              <Store size={12} /> {r.pos}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="inline-flex items-center gap-1 text-slate-600 text-xs font-medium">
+                            <Globe size={12} className="text-slate-400" /> {r.country || '—'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge className={NI_PRODUCT_STYLES[r.product] || 'bg-slate-100 text-slate-600'}>{r.product || '—'}</Badge>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge className={NI_STATUS_STYLES[r.status] || 'bg-slate-100 text-slate-600'}>{r.status || '—'}</Badge>
+                        </td>
+                        <td className="px-4 py-3 text-slate-700">{formatDate(r.requestDate)}</td>
+                        <td className="px-4 py-3 text-slate-700">{formatDate(r.completionDate)}</td>
+                        <td className="px-4 py-3 text-slate-700">{r.integratedBy || '—'}</td>
+                        <td className="px-4 py-3">
+                          <ChevronRight size={16} className="text-slate-300" />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {toast && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm px-4 py-2 rounded-lg shadow-lg flex items-center gap-2 z-50">
+            <CheckCircle2 size={14} className="text-emerald-400" /> {toast}
+          </div>
+        )}
+
+        {niDrawerOpen && (
+          <div className="fixed inset-0 z-40 flex justify-end">
+            <div className="absolute inset-0 bg-slate-900/30 transition-opacity" onClick={closeNiDrawer} />
+            <div className="relative w-full sm:max-w-lg bg-white h-full overflow-y-auto shadow-xl">
+              <div className="sticky top-0 bg-white border-b border-slate-100 px-6 py-4 flex items-center justify-between z-10">
+                <h2 className="font-display font-bold text-slate-900">{isNewNi ? 'New onboarding' : 'Edit onboarding'}</h2>
+                <button onClick={closeNiDrawer} className="p-2 rounded-lg hover:bg-slate-100 transition">
+                  <X size={18} className="text-slate-500" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-5">
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <FieldLabel>Request date</FieldLabel>
+                    <input
+                      type="date"
+                      value={niDraft.requestDate}
+                      onChange={(e) => setNiDraft({ ...niDraft, requestDate: e.target.value })}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel>Completion date</FieldLabel>
+                    <input
+                      type="date"
+                      value={niDraft.completionDate}
+                      onChange={(e) => setNiDraft({ ...niDraft, completionDate: e.target.value })}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <FieldLabel missing={!niDraft.restaurant}>Restaurant unique</FieldLabel>
+                  <input
+                    value={niDraft.restaurant}
+                    onChange={(e) => setNiDraft({ ...niDraft, restaurant: e.target.value })}
+                    placeholder="e.g. Najd Village"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                </div>
+
+                <div>
+                  <FieldLabel>POS</FieldLabel>
+                  <input
+                    value={niDraft.pos}
+                    onChange={(e) => setNiDraft({ ...niDraft, pos: e.target.value })}
+                    placeholder="e.g. Foodics"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                  />
+                </div>
+
+                <div>
+                  <FieldLabel>Country</FieldLabel>
+                  {!addingCountry ? (
+                    <div className="relative">
+                      <Globe size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                      <select
+                        value={niDraft.country}
+                        onChange={(e) => {
+                          if (e.target.value === '__add_new__') {
+                            setAddingCountry(true);
+                          } else {
+                            setNiDraft({ ...niDraft, country: e.target.value });
+                          }
+                        }}
+                        className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white appearance-none"
+                      >
+                        {countryList.map((code) => <option key={code} value={code}>{code}</option>)}
+                        <option value="__add_new__">+ Add new…</option>
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="flex gap-2">
+                      <input
+                        autoFocus
+                        value={newCountryName}
+                        onChange={(e) => setNewCountryName(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && addCountry()}
+                        placeholder="e.g. UAE"
+                        className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                      />
+                      <button onClick={addCountry} className="px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition">
+                        <Plus size={16} />
+                      </button>
+                      <button onClick={() => { setAddingCountry(false); setNewCountryName(''); }} className="px-3 rounded-lg border border-slate-200 hover:bg-slate-50 transition">
+                        <X size={16} className="text-slate-500" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <FieldLabel>Product</FieldLabel>
+                    <select
+                      value={niDraft.product}
+                      onChange={(e) => setNiDraft({ ...niDraft, product: e.target.value })}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                    >
+                      {NI_PRODUCT_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <FieldLabel>Status</FieldLabel>
+                    <select
+                      value={niDraft.status}
+                      onChange={(e) => setNiDraft({ ...niDraft, status: e.target.value })}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                    >
+                      {NI_STATUS_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <FieldLabel>Integrated by</FieldLabel>
+                  <select
+                    value={niDraft.integratedBy}
+                    onChange={(e) => setNiDraft({ ...niDraft, integratedBy: e.target.value })}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white"
+                  >
+                    {NI_INTEGRATED_BY_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                </div>
+
+                <div>
+                  <FieldLabel>Comments</FieldLabel>
+                  <textarea
+                    value={niDraft.comments}
+                    onChange={(e) => setNiDraft({ ...niDraft, comments: e.target.value })}
+                    rows={4}
+                    placeholder="Any notes..."
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition resize-none"
+                  />
+                </div>
+              </div>
+
+              <div className="sticky bottom-0 bg-white border-t border-slate-100 px-6 py-4 flex items-center justify-between gap-3">
+                {!isNewNi ? (
+                  !confirmDeleteNi ? (
+                    <button onClick={() => setConfirmDeleteNi(true)} className="flex items-center gap-1.5 text-red-500 hover:text-red-600 text-sm font-medium transition">
+                      <Trash2 size={14} /> Delete
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-500">Confirm delete?</span>
+                      <button onClick={deleteNi} className="text-red-600 font-semibold hover:underline">Delete</button>
+                      <button onClick={() => setConfirmDeleteNi(false)} className="text-slate-400 hover:underline">Cancel</button>
+                    </div>
+                  )
+                ) : <span />}
+                <div className="flex items-center gap-2">
+                  <button onClick={closeNiDrawer} className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition">
+                    Cancel
+                  </button>
+                  <button onClick={saveNi} className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition">
+                    <Pencil size={14} /> {isNewNi ? 'Add onboarding' : 'Save changes'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (currentView === 'vault') {
+    return (
+      <div className="min-h-screen w-full bg-white" style={{ fontFamily: "'Inter', ui-sans-serif, system-ui, sans-serif" }}>
+        <div className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-violet-100">
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 py-4 flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-3">
+              <button onClick={() => setCurrentView('tracker')} className="p-2 rounded-lg hover:bg-slate-100 transition" title="Back to tracker">
+                <ArrowLeft size={18} className="text-slate-500" />
+              </button>
+              <div>
+                <h1 className="font-display font-bold text-lg text-slate-900 leading-tight flex items-center gap-1.5">
+                  <KeyRound size={18} className="text-violet-500" /> POS Vault
+                </h1>
+                <p className="text-xs text-slate-400">{vaultItems.length} saved · passwords hidden by default</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={openVaultForm}
+                className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+              >
+                <Plus size={16} /> Add Credential
+              </button>
+              <button onClick={handleSignOut} title="Sign out" className="p-2 rounded-lg hover:bg-slate-100 transition">
+                <LogOut size={16} className="text-slate-400" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 py-6">
+          {vaultItems.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-24 text-center border border-dashed border-violet-200 rounded-2xl">
+              <div className="w-14 h-14 rounded-full bg-violet-50 flex items-center justify-center mb-4">
+                <KeyRound size={24} className="text-violet-400" />
+              </div>
+              <h3 className="font-display font-semibold text-slate-800 mb-1">No credentials saved yet</h3>
+              <p className="text-sm text-slate-500 mb-5 max-w-sm">Store AnyDesk/TeamViewer, POS, or EMC access here — passwords stay hidden until someone deliberately reveals them.</p>
+              <button onClick={openVaultForm} className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition">
+                <Plus size={16} /> Add Credential
+              </button>
+            </div>
+          ) : (
+            <div className="border border-slate-100 rounded-2xl overflow-hidden">
+              <div className="divide-y divide-slate-100">
+                {vaultItems.map((v) => {
+                  const typeInfo = VAULT_TYPES.find((t) => t.key === v.type);
+                  const TypeIcon = typeInfo ? typeInfo.icon : KeyRound;
+                  return (
+                    <div
+                      key={v.id}
+                      onClick={() => openEditVault(v)}
+                      className="px-5 py-3 flex items-center gap-3 flex-wrap cursor-pointer hover:bg-violet-50/40 transition-colors"
+                    >
+                      <div className="w-9 h-9 rounded-lg bg-violet-50 flex items-center justify-center flex-shrink-0">
+                        <TypeIcon size={16} className="text-violet-500" />
+                      </div>
+                      <div className="flex-1 min-w-[160px]">
+                        <p className="font-medium text-slate-800">{v.restaurant || 'Untitled'}</p>
+                        <div className="flex items-center gap-1 text-xs text-slate-500 mt-0.5">
+                          <Globe size={11} /> {v.country || '—'}
+                        </div>
+                      </div>
+                      <Badge className={VAULT_TYPE_STYLES[v.type] || 'bg-slate-100 text-slate-600'}>
+                        {VAULT_TYPE_LABELS[v.type] || 'Unknown'}
+                      </Badge>
+                      <span className="text-xs text-slate-400 font-mono">••••••••</span>
+                      <ChevronRight size={16} className="text-slate-300" />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {toast && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm px-4 py-2 rounded-lg shadow-lg flex items-center gap-2 z-50">
+            <CheckCircle2 size={14} className="text-emerald-400" /> {toast}
+          </div>
+        )}
+
+        {vaultDrawerOpen && (
+          <div className="fixed inset-0 z-40 flex justify-end">
+            <div className="absolute inset-0 bg-slate-900/30 transition-opacity" onClick={closeVaultDrawer} />
+            <div className="relative w-full sm:max-w-lg bg-white h-full overflow-y-auto shadow-xl">
+              <div className="sticky top-0 bg-white border-b border-slate-100 px-6 py-4 flex items-center justify-between z-10">
+                <h2 className="font-display font-bold text-slate-900">
+                  {vaultStep === 'type' ? 'Add credential' : isNewVault ? 'New credential' : 'Edit credential'}
+                </h2>
+                <button onClick={closeVaultDrawer} className="p-2 rounded-lg hover:bg-slate-100 transition">
+                  <X size={18} className="text-slate-500" />
+                </button>
+              </div>
+
+              {vaultStep === 'type' ? (
+                <div className="p-6 space-y-3">
+                  <p className="text-sm text-slate-500 mb-2">What kind of access is this?</p>
+                  {VAULT_TYPES.map((t) => {
+                    const TypeIcon = t.icon;
+                    return (
+                      <button
+                        key={t.key}
+                        onClick={() => selectVaultType(t.key)}
+                        className="w-full flex items-center gap-3 border border-slate-200 hover:border-violet-300 hover:bg-violet-50/50 rounded-xl px-4 py-3 text-left transition"
+                      >
+                        <div className="w-9 h-9 rounded-lg bg-violet-50 flex items-center justify-center flex-shrink-0">
+                          <TypeIcon size={16} className="text-violet-500" />
+                        </div>
+                        <span className="text-sm font-medium text-slate-800">{t.label}</span>
+                        <ChevronRight size={16} className="text-slate-300 ml-auto" />
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <>
+                  <div className="p-6 space-y-5">
+                    <div className="flex items-center gap-2">
+                      <Badge className={VAULT_TYPE_STYLES[vaultDraft.type] || 'bg-slate-100 text-slate-600'}>
+                        {VAULT_TYPE_LABELS[vaultDraft.type] || 'Unknown'}
+                      </Badge>
+                      {isNewVault && (
+                        <button onClick={() => setVaultStep('type')} className="text-xs text-violet-600 hover:text-violet-700 transition">
+                          Change type
+                        </button>
+                      )}
+                    </div>
+
+                    <div>
+                      <FieldLabel missing={!vaultDraft.restaurant}>Restaurant unique</FieldLabel>
+                      <input
+                        value={vaultDraft.restaurant}
+                        onChange={(e) => setVaultDraft({ ...vaultDraft, restaurant: e.target.value })}
+                        placeholder="e.g. Najd Village"
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                      />
+                    </div>
+
+                    <div>
+                      <FieldLabel>Country</FieldLabel>
+                      {!addingCountry ? (
+                        <div className="relative">
+                          <Globe size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                          <select
+                            value={vaultDraft.country}
+                            onChange={(e) => {
+                              if (e.target.value === '__add_new__') {
+                                setAddingCountry(true);
+                              } else {
+                                setVaultDraft({ ...vaultDraft, country: e.target.value });
+                              }
+                            }}
+                            className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition bg-white appearance-none"
+                          >
+                            {countryList.map((code) => <option key={code} value={code}>{code}</option>)}
+                            <option value="__add_new__">+ Add new…</option>
+                          </select>
+                        </div>
+                      ) : (
+                        <div className="flex gap-2">
+                          <input
+                            autoFocus
+                            value={newCountryName}
+                            onChange={(e) => setNewCountryName(e.target.value)}
+                            onKeyDown={(e) => e.key === 'Enter' && addCountry()}
+                            placeholder="e.g. UAE"
+                            className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                          />
+                          <button onClick={addCountry} className="px-3 rounded-lg bg-violet-600 hover:bg-violet-700 text-white transition">
+                            <Plus size={16} />
+                          </button>
+                          <button onClick={() => { setAddingCountry(false); setNewCountryName(''); }} className="px-3 rounded-lg border border-slate-200 hover:bg-slate-50 transition">
+                            <X size={16} className="text-slate-500" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="border-t border-slate-100 pt-5 space-y-4">
+                      {vaultDraft.type === 'remote' && (
+                        <>
+                          <div>
+                            <FieldLabel missing={!vaultDraft.remoteId}>AnyDesk / TeamViewer ID</FieldLabel>
+                            <input
+                              value={vaultDraft.remoteId}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, remoteId: e.target.value })}
+                              placeholder="e.g. 123 456 789"
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <PasswordField
+                            label="Password (optional)"
+                            value={vaultDraft.remotePassword}
+                            onChange={(e) => setVaultDraft({ ...vaultDraft, remotePassword: e.target.value })}
+                            placeholder="Leave blank if not needed"
+                          />
+                        </>
+                      )}
+
+                      {vaultDraft.type === 'pos' && (
+                        <>
+                          <div>
+                            <FieldLabel>POS name</FieldLabel>
+                            <input
+                              value={vaultDraft.posName}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, posName: e.target.value })}
+                              placeholder="e.g. Foodics"
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <div>
+                            <FieldLabel>Base URL</FieldLabel>
+                            <input
+                              value={vaultDraft.baseUrl}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, baseUrl: e.target.value })}
+                              placeholder="https://..."
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <div>
+                            <FieldLabel>Username</FieldLabel>
+                            <input
+                              value={vaultDraft.posUsername}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, posUsername: e.target.value })}
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <PasswordField
+                            label="Password"
+                            value={vaultDraft.posPassword}
+                            onChange={(e) => setVaultDraft({ ...vaultDraft, posPassword: e.target.value })}
+                          />
+                        </>
+                      )}
+
+                      {vaultDraft.type === 'emc' && (
+                        <>
+                          <div>
+                            <FieldLabel>Username</FieldLabel>
+                            <input
+                              value={vaultDraft.emcUsername}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, emcUsername: e.target.value })}
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <div>
+                            <FieldLabel>Shortname</FieldLabel>
+                            <input
+                              value={vaultDraft.emcShortname}
+                              onChange={(e) => setVaultDraft({ ...vaultDraft, emcShortname: e.target.value })}
+                              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
+                            />
+                          </div>
+                          <PasswordField
+                            label="Password"
+                            value={vaultDraft.emcPassword}
+                            onChange={(e) => setVaultDraft({ ...vaultDraft, emcPassword: e.target.value })}
+                          />
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="sticky bottom-0 bg-white border-t border-slate-100 px-6 py-4 flex items-center justify-between gap-3">
+                    {!isNewVault ? (
+                      !confirmDeleteVault ? (
+                        <button onClick={() => setConfirmDeleteVault(true)} className="flex items-center gap-1.5 text-red-500 hover:text-red-600 text-sm font-medium transition">
+                          <Trash2 size={14} /> Delete
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="text-slate-500">Confirm delete?</span>
+                          <button onClick={deleteVault} className="text-red-600 font-semibold hover:underline">Delete</button>
+                          <button onClick={() => setConfirmDeleteVault(false)} className="text-slate-400 hover:underline">Cancel</button>
+                        </div>
+                      )
+                    ) : <span />}
+                    <div className="flex items-center gap-2">
+                      <button onClick={closeVaultDrawer} className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition">
+                        Cancel
+                      </button>
+                      <button onClick={saveVault} className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-violet-600 hover:bg-violet-700 text-white rounded-lg transition">
+                        <Pencil size={14} /> {isNewVault ? 'Add credential' : 'Save changes'}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen w-full bg-white" style={{ fontFamily: "'Inter', ui-sans-serif, system-ui, sans-serif" }}>
       {/* Header */}
@@ -893,26 +1956,35 @@ export default function App() {
                   className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 focus-ring transition"
                 />
               </div>
-              <div className="flex items-center gap-1 border border-slate-200 rounded-lg p-1">
-                <button
-                  onClick={downloadTemplateCSV}
-                  title="Download a CSV template to fill in and re-upload"
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-md transition"
-                >
-                  <Download size={13} /> Template
-                </button>
-                <div className="w-px h-4 bg-slate-200" />
-                <button
-                  onClick={triggerFileInput}
-                  disabled={importing}
-                  title="Upload a filled-in CSV to bulk-add POS"
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-violet-600 hover:bg-violet-50 rounded-md transition disabled:opacity-50"
-                >
-                  {importing ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
-                  {importing ? 'Importing...' : 'Import CSV'}
-                </button>
-                <input ref={fileInputRef} type="file" accept=".csv" onChange={handleFileSelected} className="hidden" />
-              </div>
+              <button
+                onClick={downloadTemplateCSV}
+                title="Download a CSV template to fill in and re-upload"
+                className="flex items-center gap-1.5 border border-violet-200 text-violet-600 hover:bg-violet-50 text-sm font-medium px-3 py-2 rounded-lg transition"
+              >
+                <Download size={16} /> Template
+              </button>
+              <button
+                onClick={triggerFileInput}
+                disabled={importing}
+                title="Upload a filled-in CSV to bulk-add POS"
+                className="flex items-center gap-1.5 border border-violet-200 text-violet-600 hover:bg-violet-50 text-sm font-medium px-3 py-2 rounded-lg transition disabled:opacity-50"
+              >
+                {importing ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
+                {importing ? 'Importing...' : 'Import CSV'}
+              </button>
+              <input ref={fileInputRef} type="file" accept=".csv" onChange={handleFileSelected} className="hidden" />
+              <button
+                onClick={() => setCurrentView('newIntegrations')}
+                className="flex items-center gap-1.5 border border-violet-200 text-violet-600 hover:bg-violet-50 text-sm font-medium px-3 py-2 rounded-lg transition"
+              >
+                <ClipboardList size={16} /> New Onboardings
+              </button>
+              <button
+                onClick={() => setCurrentView('vault')}
+                className="flex items-center gap-1.5 border border-violet-200 text-violet-600 hover:bg-violet-50 text-sm font-medium px-3 py-2 rounded-lg transition"
+              >
+                <KeyRound size={16} /> POS Vault
+              </button>
               <button
                 onClick={openNew}
                 className="flex items-center gap-1.5 bg-violet-600 hover:bg-violet-700 active:scale-[0.98] text-white text-sm font-medium px-4 py-2 rounded-lg transition"
@@ -982,6 +2054,9 @@ export default function App() {
                   </div>
                 )}
               </div>
+              <button onClick={handleSignOut} title="Sign out" className="p-2 rounded-lg hover:bg-slate-100 transition">
+                <LogOut size={16} className="text-slate-400" />
+              </button>
             </div>
           </div>
         </div>
