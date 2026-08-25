@@ -47,6 +47,7 @@ const STATUS_OPTIONS = [
   'Ready for Live Test',
   'Ready for Go Live',
   'Ready - Find Restaurant',
+  'Halted',
 ];
 const STATUS_STYLES = {
   'Pending with Vendor': 'bg-amber-100 text-amber-800',
@@ -56,6 +57,7 @@ const STATUS_STYLES = {
   'Ready for Live Test': 'bg-emerald-100 text-emerald-800',
   'Ready for Go Live': 'bg-lime-100 text-lime-800',
   'Ready - Find Restaurant': 'bg-purple-100 text-purple-700',
+  'Halted': 'bg-red-100 text-red-700',
 };
 
 const ONGOING_STATUSES = STATUS_OPTIONS.filter((s) => s !== 'Ready for Go Live');
